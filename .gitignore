@@ -1,0 +1,6 @@
+.env
+.env.*
+.dev.vars
+.wrangler/
+.vercel/
+node_modules/

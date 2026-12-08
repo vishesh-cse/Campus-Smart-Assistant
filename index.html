@@ -210,6 +210,88 @@
                     </div>
                 </section>
 
+                <section class="panel helpdesk-panel" id="helpdesk" aria-labelledby="helpdeskTitle">
+                    <div class="panel-heading helpdesk-heading">
+                        <div>
+                            <h2 id="helpdeskTitle">AI Help Desk</h2>
+                            <p>Academic assistance via UnoRouter (secure backend proxy required).</p>
+                        </div>
+                        <div class="helpdesk-header-actions">
+                            <span class="ai-status-pill" id="aiStatusPill">
+                                <span class="ai-status-dot"></span>
+                                <span id="aiStatusText">Not configured</span>
+                            </span>
+                            <button class="secondary-button" type="button" data-action="configure-ai">
+                                Configure API
+                            </button>
+                            <button class="secondary-button" type="button" id="aiClearButton" data-action="clear-ai-chat">
+                                Clear chat
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="ai-config-banner" id="aiConfigBanner">
+                        <div>
+                            <strong>Proxy not configured (honest demo state)</strong>
+                            <p>
+                                Static hosting cannot store API keys safely. Deploy the included
+                                Cloudflare Worker or Vercel proxy with <code>UNOROUTER_API_KEY</code>,
+                                then connect its endpoint URL here.
+                            </p>
+                        </div>
+                        <button class="primary-button" type="button" data-action="configure-ai">
+                            Connect Proxy
+                        </button>
+                    </div>
+
+                    <div class="helpdesk-presets" aria-label="Suggested academic prompts">
+                        <button class="preset-chip" type="button" data-ai-preset="Explain recursion vs iteration with a simple example and time complexity.">
+                            Explain a concept
+                        </button>
+                        <button class="preset-chip" type="button" data-ai-preset="Help me build a focused 60-minute study session plan based on my current academic workload.">
+                            Plan a study session
+                        </button>
+                        <button class="preset-chip" type="button" data-ai-preset="Summarize these study notes into key bullet points and 3 self-test questions:\n\n[Paste your notes here]">
+                            Summarize my notes
+                        </button>
+                        <button class="preset-chip" type="button" data-ai-preset="How can I use Campus Smart Assistant effectively for attendance, timetable, assignments, and study goals?">
+                            App guide
+                        </button>
+                    </div>
+
+                    <label class="ai-context-toggle" for="aiContextToggle">
+                        <input type="checkbox" id="aiContextToggle">
+                        <span>Share my saved subjects, pending assignments, and study goals with the prompt</span>
+                    </label>
+
+                    <div class="ai-chat-log" id="aiChatMessages" role="log" aria-live="polite" aria-label="AI Help Desk conversation">
+                        <div class="empty-state ai-empty-state">
+                            <div class="empty-icon">✳</div>
+                            <h3>Ready when your UnoRouter proxy is connected</h3>
+                            <p>Ask programming or coursework questions, plan study sessions, or paste notes to summarize.</p>
+                        </div>
+                    </div>
+
+                    <p class="dialog-error ai-error-banner" id="aiErrorBanner" hidden></p>
+
+                    <form class="ai-form" id="aiChatForm">
+                        <label class="sr-only" for="aiPromptInput">Ask an academic question</label>
+                        <textarea
+                            id="aiPromptInput"
+                            rows="2"
+                            maxlength="4000"
+                            placeholder="Ask an academic question, paste notes to summarize, or plan a study session..."
+                            required
+                        ></textarea>
+                        <div class="ai-form-footer">
+                            <span class="list-item-meta" id="aiModelMeta">Model: unorouter/glm-4.5-flash:free</span>
+                            <button class="primary-button" type="submit" id="aiSendButton">
+                                Send
+                            </button>
+                        </div>
+                    </form>
+                </section>
+
                 <section class="quick-actions section-block">
                     <div class="section-heading">
                         <div>
@@ -233,9 +315,9 @@
                             <span><strong>Update timetable</strong><small>Plan your day</small></span>
                             <span class="action-arrow">↗</span>
                         </button>
-                        <button class="action-card" data-action="coming-soon">
+                        <button class="action-card" data-action="open-helpdesk">
                             <span class="action-icon green">✳</span>
-                            <span><strong>AI Help Desk</strong><small>Planned in a future phase</small></span>
+                            <span><strong>AI Help Desk</strong><small>Study help via UnoRouter</small></span>
                             <span class="action-arrow">↗</span>
                         </button>
                     </div>

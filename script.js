@@ -7,6 +7,7 @@
 ======================================== */
 
 const STORAGE_KEY = "campusSmartAssistant_v1";
+const DEFAULT_AI_MODEL = "unorouter/glm-4.5-flash:free";
 
 const DEFAULT_DATA = {
     attendanceTarget: 75,
@@ -14,11 +15,18 @@ const DEFAULT_DATA = {
     timetable: [],
     assignments: [],
     studyGoals: [],
+    aiSettings: {
+        proxyUrl: "",
+        model: DEFAULT_AI_MODEL,
+        includeAcademicContext: false
+    },
+    aiChatHistory: [],
     theme: "dark"
 };
 
 let appData = loadData();
 let toastTimer = null;
+let aiRequestInFlight = false;
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -88,6 +96,47 @@ function sanitizeStudyGoals(items) {
         }));
 }
 
+function isValidProxyUrl(value) {
+    if (!value) return false;
+    try {
+        const parsed = new URL(value);
+        if (parsed.protocol === "https:") return true;
+        if (parsed.protocol === "http:" && (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1")) {
+            return true;
+        }
+        return false;
+    } catch {
+        return false;
+    }
+}
+
+function sanitizeAiSettings(raw) {
+    const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    const proxyUrl = String(source.proxyUrl ?? "").trim();
+    const model = String(source.model ?? "").trim();
+
+    return {
+        proxyUrl: isValidProxyUrl(proxyUrl) ? proxyUrl : "",
+        model: model || DEFAULT_AI_MODEL,
+        includeAcademicContext: Boolean(source.includeAcademicContext)
+    };
+}
+
+function sanitizeAiChatHistory(items) {
+    if (!Array.isArray(items)) return [];
+    return items
+        .filter(item => item && typeof item === "object" && (item.role === "user" || item.role === "assistant"))
+        .slice(-30)
+        .map(item => ({
+            id: typeof item.id === "string" && item.id ? item.id : generateId(),
+            role: item.role,
+            content: String(item.content ?? "").trim(),
+            model: typeof item.model === "string" ? item.model : "",
+            timestamp: typeof item.timestamp === "string" ? item.timestamp : ""
+        }))
+        .filter(item => item.content.length > 0);
+}
+
 function loadData() {
     try {
         const saved = localStorage.getItem(STORAGE_KEY);
@@ -113,7 +162,9 @@ function loadData() {
             subjects: sanitizeSubjects(parsed.subjects),
             timetable: sanitizeTimetable(parsed.timetable),
             assignments: sanitizeAssignments(parsed.assignments),
-            studyGoals: sanitizeStudyGoals(parsed.studyGoals)
+            studyGoals: sanitizeStudyGoals(parsed.studyGoals),
+            aiSettings: sanitizeAiSettings(parsed.aiSettings),
+            aiChatHistory: sanitizeAiChatHistory(parsed.aiChatHistory)
         };
     } catch (error) {
         console.error("Could not load saved data:", error);
@@ -1111,6 +1162,352 @@ function renderDashboard() {
     renderTimetable();
     renderAssignments();
     renderStudyGoals();
+    renderAiHelpDesk();
+}
+
+/* ========================================
+   AI HELP DESK (UNOROUTER PROXY)
+======================================== */
+
+function formatAiMessageHtml(text) {
+    return escapeHTML(text)
+        .replace(/`([^`]+)`/g, "<code>$1</code>")
+        .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+        .replace(/\n/g, "<br>");
+}
+
+function setAiError(message = "") {
+    const banner = $("#aiErrorBanner");
+    if (!banner) return;
+    banner.textContent = message;
+    banner.hidden = !message;
+}
+
+function buildAcademicContextSummary() {
+    const lines = [];
+
+    if (appData.subjects.length > 0) {
+        const subjectLines = appData.subjects.slice(0, 8).map(subject => {
+            const stats = getAttendance(subject);
+            const pct = stats.total > 0 ? `${stats.percentage.toFixed(1)}%` : "no classes yet";
+            return `- ${subject.name}: ${stats.attended}/${stats.total} (${pct}, target ${stats.target}%)`;
+        });
+        lines.push(`Subjects:\n${subjectLines.join("\n")}`);
+    }
+
+    const pendingAssignments = appData.assignments.filter(item => !item.completed).slice(0, 8);
+    if (pendingAssignments.length > 0) {
+        const assignmentLines = pendingAssignments.map(
+            item => `- ${item.title} (${item.subject || "General"}, due ${item.dueDate || "unscheduled"}, ${item.priority})`
+        );
+        lines.push(`Pending assignments:\n${assignmentLines.join("\n")}`);
+    }
+
+    const openGoals = appData.studyGoals.filter(item => !item.completed).slice(0, 8);
+    if (openGoals.length > 0) {
+        const goalLines = openGoals.map(goal => `- ${goal.title} (${goal.minutes} min)`);
+        lines.push(`Active study goals:\n${goalLines.join("\n")}`);
+    }
+
+    return lines.join("\n\n").slice(0, 1800);
+}
+
+function configureAiHelpDesk() {
+    const modelChoices = [
+        "unorouter/glm-4.5-flash:free",
+        "unorouter/gemma-4-31b-it:free",
+        "unorouter/deepseek-v4-pro",
+        "unorouter/claude-sonnet-5"
+    ];
+
+    openDialog(
+        "Configure AI Help Desk",
+        "Connect your deployed UnoRouter backend proxy (Cloudflare Worker or Vercel). Keep UNOROUTER_API_KEY on the server, never in browser code.",
+        `
+            ${field("proxyUrl", "Backend Proxy Endpoint URL (optional)", "url", {
+                required: false,
+                placeholder: "https://your-worker.workers.dev"
+            })}
+            ${field("aiModel", "UnoRouter Model ID", "text", {
+                list: "unorouterModelSuggestions",
+                placeholder: DEFAULT_AI_MODEL
+            })}
+            <datalist id="unorouterModelSuggestions">
+                ${modelChoices.map(model => `<option value="${escapeHTML(model)}"></option>`).join("")}
+            </datalist>
+        `,
+        "Save Settings",
+        values => {
+            const proxyUrl = (values.proxyUrl ?? "").trim();
+            const model = (values.aiModel ?? "").trim() || DEFAULT_AI_MODEL;
+
+            if (proxyUrl && !isValidProxyUrl(proxyUrl)) {
+                return "Enter a valid https:// proxy URL (or http://localhost for local testing).";
+            }
+
+            if (!/^[a-zA-Z0-9._:/-]{3,100}$/.test(model)) {
+                return "Enter a valid UnoRouter model ID (e.g. unorouter/glm-4.5-flash:free).";
+            }
+
+            appData.aiSettings.proxyUrl = proxyUrl;
+            appData.aiSettings.model = model;
+            saveData();
+            setAiError("");
+            renderAiHelpDesk();
+
+            showToast(
+                proxyUrl
+                    ? "UnoRouter proxy endpoint saved."
+                    : "Proxy disconnected. AI Help Desk is in unconfigured mode."
+            );
+        }
+    );
+
+    const urlInput = $("#proxyUrl");
+    if (urlInput) {
+        urlInput.value = appData.aiSettings.proxyUrl || "";
+    }
+
+    const modelInput = $("#aiModel");
+    if (modelInput) {
+        modelInput.value = appData.aiSettings.model || DEFAULT_AI_MODEL;
+    }
+}
+
+function clearAiChat() {
+    if (appData.aiChatHistory.length === 0) {
+        showToast("Chat history is already empty.");
+        return;
+    }
+
+    appData.aiChatHistory = [];
+    saveData();
+    setAiError("");
+    renderAiHelpDesk();
+    showToast("AI Help Desk conversation cleared.");
+}
+
+function renderAiHelpDesk() {
+    const settings = appData.aiSettings || DEFAULT_DATA.aiSettings;
+    const isConnected = isValidProxyUrl(settings.proxyUrl);
+
+    const statusPill = $("#aiStatusPill");
+    const statusText = $("#aiStatusText");
+    if (statusPill && statusText) {
+        statusPill.classList.toggle("connected", isConnected);
+        statusText.textContent = isConnected ? "Proxy connected" : "Not configured";
+    }
+
+    const banner = $("#aiConfigBanner");
+    if (banner) {
+        banner.hidden = isConnected;
+    }
+
+    const modelMeta = $("#aiModelMeta");
+    if (modelMeta) {
+        modelMeta.textContent = `Model: ${settings.model || DEFAULT_AI_MODEL}`;
+    }
+
+    const contextToggle = $("#aiContextToggle");
+    if (contextToggle) {
+        contextToggle.checked = Boolean(settings.includeAcademicContext);
+    }
+
+    const clearButton = $("#aiClearButton");
+    if (clearButton) {
+        clearButton.disabled = appData.aiChatHistory.length === 0;
+    }
+
+    const container = $("#aiChatMessages");
+    if (!container) return;
+
+    if (appData.aiChatHistory.length === 0) {
+        container.innerHTML = `
+            <div class="empty-state ai-empty-state">
+                <div class="empty-icon">✳</div>
+                <h3>${isConnected ? "Ask your first academic question" : "Ready when your UnoRouter proxy is connected"}</h3>
+                <p>
+                    ${isConnected
+                        ? "Ask programming or coursework questions, plan study sessions, or paste notes to summarize."
+                        : "Connect a Cloudflare Worker or Vercel proxy endpoint above to enable live UnoRouter responses."}
+                </p>
+            </div>
+        `;
+        return;
+    }
+
+    container.innerHTML = appData.aiChatHistory.map(message => {
+        const isUser = message.role === "user";
+        const label = isUser ? "You" : `AI Help Desk${message.model ? ` · ${message.model}` : ""}`;
+        const timeText = message.timestamp
+            ? new Date(message.timestamp).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })
+            : "";
+
+        return `
+            <article class="ai-message ${isUser ? "user" : "assistant"}">
+                <div class="ai-message-meta">
+                    <span>${escapeHTML(label)}</span>
+                    ${timeText ? `<span>${escapeHTML(timeText)}</span>` : ""}
+                </div>
+                <div class="ai-message-body">${formatAiMessageHtml(message.content)}</div>
+            </article>
+        `;
+    }).join("");
+
+    container.scrollTop = container.scrollHeight;
+}
+
+async function sendAiPrompt(rawPrompt) {
+    if (aiRequestInFlight) return;
+
+    const prompt = String(rawPrompt ?? "").trim();
+    if (!prompt) {
+        setAiError("Please enter a question or prompt before sending.");
+        return;
+    }
+    if (prompt.length > 4000) {
+        setAiError("Prompt must be 4000 characters or fewer.");
+        return;
+    }
+
+    const settings = appData.aiSettings || DEFAULT_DATA.aiSettings;
+    if (!isValidProxyUrl(settings.proxyUrl)) {
+        setAiError("No UnoRouter proxy URL is configured. Click \"Connect Proxy\" to set your backend endpoint.");
+        showToast("Configure a UnoRouter proxy endpoint first.");
+        return;
+    }
+
+    setAiError("");
+    aiRequestInFlight = true;
+
+    const sendButton = $("#aiSendButton");
+    const input = $("#aiPromptInput");
+    if (sendButton) {
+        sendButton.disabled = true;
+        sendButton.textContent = "Thinking...";
+    }
+
+    const userEntry = {
+        id: generateId(),
+        role: "user",
+        content: prompt,
+        model: "",
+        timestamp: new Date().toISOString()
+    };
+
+    const previousHistory = [...appData.aiChatHistory];
+    appData.aiChatHistory = [...previousHistory, userEntry].slice(-30);
+    saveData();
+    renderAiHelpDesk();
+    if (input) input.value = "";
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 30000);
+
+    try {
+        const requestMessages = appData.aiChatHistory
+            .slice(-12)
+            .map(item => ({ role: item.role, content: item.content }));
+
+        const payload = {
+            model: settings.model || DEFAULT_AI_MODEL,
+            messages: requestMessages,
+            systemContext: settings.includeAcademicContext ? buildAcademicContextSummary() : ""
+        };
+
+        const response = await fetch(settings.proxyUrl, {
+            method: "POST",
+            signal: controller.signal,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+        });
+
+        let data = null;
+        try {
+            data = await response.json();
+        } catch {
+            data = null;
+        }
+
+        if (!response.ok) {
+            throw new Error(data?.error || `Proxy returned HTTP ${response.status}.`);
+        }
+
+        const reply = typeof data?.reply === "string" ? data.reply.trim() : "";
+        if (!reply) {
+            throw new Error("Proxy returned an empty AI response.");
+        }
+
+        appData.aiChatHistory = [
+            ...appData.aiChatHistory,
+            {
+                id: generateId(),
+                role: "assistant",
+                content: reply,
+                model: typeof data?.model === "string" ? data.model : settings.model,
+                timestamp: new Date().toISOString()
+            }
+        ].slice(-30);
+
+        saveData();
+        renderAiHelpDesk();
+    } catch (error) {
+        appData.aiChatHistory = previousHistory;
+        saveData();
+        renderAiHelpDesk();
+        if (input) input.value = prompt;
+
+        const message = error?.name === "AbortError"
+            ? "Request timed out after 30 seconds. Check your proxy or try a shorter prompt."
+            : error?.message === "Failed to fetch"
+                ? "Could not reach the proxy URL. Verify the endpoint is deployed and allows this origin via CORS."
+                : error?.message || "Could not complete the AI request.";
+
+        setAiError(message);
+    } finally {
+        clearTimeout(timeoutId);
+        aiRequestInFlight = false;
+        if (sendButton) {
+            sendButton.disabled = false;
+            sendButton.textContent = "Send";
+        }
+    }
+}
+
+function setupAiHelpDesk() {
+    const form = $("#aiChatForm");
+    const input = $("#aiPromptInput");
+    const contextToggle = $("#aiContextToggle");
+
+    if (form && input) {
+        form.addEventListener("submit", event => {
+            event.preventDefault();
+            sendAiPrompt(input.value);
+        });
+
+        input.addEventListener("keydown", event => {
+            if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                sendAiPrompt(input.value);
+            }
+        });
+    }
+
+    $$("[data-ai-preset]").forEach(chip => {
+        chip.addEventListener("click", () => {
+            if (!input) return;
+            input.value = chip.dataset.aiPreset || "";
+            input.focus();
+            setAiError("");
+        });
+    });
+
+    if (contextToggle) {
+        contextToggle.addEventListener("change", () => {
+            appData.aiSettings.includeAcademicContext = contextToggle.checked;
+            saveData();
+        });
+    }
 }
 
 /* ========================================
@@ -1285,6 +1682,26 @@ function setupActions() {
                 deleteStudyGoal(id);
                 break;
 
+            case "configure-ai":
+                configureAiHelpDesk();
+                break;
+
+            case "clear-ai-chat":
+                clearAiChat();
+                break;
+
+            case "open-helpdesk": {
+                const helpdeskSection = $("#helpdesk");
+                const helpdeskNav = $('.nav-item[data-section="helpdesk"]');
+                if (helpdeskNav) setActiveNavLink(helpdeskNav);
+                if (helpdeskSection) {
+                    helpdeskSection.scrollIntoView({ behavior: "smooth", block: "start" });
+                }
+                const promptInput = $("#aiPromptInput");
+                if (promptInput) promptInput.focus();
+                break;
+            }
+
             case "coming-soon":
                 showToast("This feature is planned for a future version.");
                 break;
@@ -1307,6 +1724,7 @@ function initializeApp() {
     setupSidebar();
     setupNavigation();
     setupActions();
+    setupAiHelpDesk();
     renderDashboard();
 
     console.info("Campus Smart Assistant initialized.");
