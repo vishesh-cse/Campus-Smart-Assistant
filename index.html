@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#0b1020">
+    <meta name="description" content="Campus Smart Assistant: manage attendance, classes, assignments, and academic goals.">
+    <title>Campus Smart Assistant</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="script.js" defer></script>
+</head>
+<body>
+    <div class="app-shell">
+        <aside class="sidebar" id="sidebar">
+            <a href="#dashboard" class="brand">
+                <span class="brand-icon">C</span>
+                <span>Campus<span class="brand-light">Assist</span></span>
+            </a>
+
+            <p class="nav-label">WORKSPACE</p>
+
+            <nav class="navigation" aria-label="Main navigation">
+                <a href="#dashboard" class="nav-item active" data-section="dashboard" aria-current="page">
+                    <span>▦</span> Dashboard
+                </a>
+                <a href="#attendance" class="nav-item" data-section="attendance">
+                    <span>◷</span> Attendance
+                </a>
+                <a href="#timetable" class="nav-item" data-section="timetable">
+                    <span>▦</span> Timetable
+                </a>
+                <a href="#assignments" class="nav-item" data-section="assignments">
+                    <span>☷</span> Assignments
+                </a>
+                <a href="#notes" class="nav-item" data-section="notes">
+                    <span>▤</span> Notes
+                </a>
+                <a href="#study" class="nav-item" data-section="study">
+                    <span>◎</span> Study Planner
+                </a>
+                <a href="#calculator" class="nav-item" data-section="calculator">
+                    <span>∑</span> CGPA Calculator
+                </a>
+                <a href="#helpdesk" class="nav-item" data-section="helpdesk">
+                    <span>✳</span> AI Help Desk
+                </a>
+            </nav>
+
+            <div class="sidebar-bottom">
+                <div class="sidebar-tip">
+                    <span class="tip-icon">✦</span>
+                    <h3>Small steps, big goals.</h3>
+                    <p>Stay organized and make every study session count.</p>
+                </div>
+                <p class="version">CAMPUS ASSIST · v1.0</p>
+            </div>
+        </aside>
+
+        <main class="main-content" id="dashboard">
+            <header class="topbar">
+                <button class="icon-button menu-button" id="menuButton"
+                    aria-label="Open navigation" aria-expanded="false">☰</button>
+
+                <div class="breadcrumb">Workspace <span>/</span> Dashboard</div>
+
+                <div class="topbar-actions">
+                    <span class="date-label" id="currentDate"></span>
+                    <button class="icon-button theme-button" id="themeButton"
+                        aria-label="Toggle color theme" title="Toggle theme">☼</button>
+                    <div class="avatar" title="Student profile">S</div>
+                </div>
+            </header>
+
+            <div class="page-content">
+                <section class="welcome-section">
+                    <div>
+                        <p class="eyebrow">YOUR STUDENT WORKSPACE</p>
+                        <h1>Welcome back, <span>Student.</span></h1>
+                        <p class="welcome-subtitle">Your college life, organized in one place.</p>
+                    </div>
+                    <div class="welcome-decoration" aria-hidden="true">✦</div>
+                </section>
+
+                <section class="section-block" aria-labelledby="overviewTitle">
+                    <div class="section-heading">
+                        <div>
+                            <h2 id="overviewTitle">Your overview</h2>
+                            <p>Here's a snapshot of your academic life.</p>
+                        </div>
+                        <span class="status-pill"><span class="status-dot"></span> Dashboard ready</span>
+                    </div>
+
+                    <div class="stats-grid">
+                        <article class="stat-card">
+                            <div class="stat-top">
+                                <span class="stat-icon purple">◷</span>
+                                <span class="stat-caption">Attendance</span>
+                            </div>
+                            <div class="stat-value" id="attendanceStat">
+                                <span id="attendanceValue">--</span><span class="stat-unit" id="attendanceUnit">%</span>
+                            </div>
+                            <p class="stat-description" id="attendanceDesc">Add subjects to track attendance</p>
+                            <a href="#attendance" class="text-link">Track attendance →</a>
+                        </article>
+
+                        <article class="stat-card">
+                            <div class="stat-top">
+                                <span class="stat-icon blue">▦</span>
+                                <span class="stat-caption">Today's classes</span>
+                            </div>
+                            <div class="stat-value" id="classCount">0</div>
+                            <p class="stat-description" id="classDesc">Classes in your schedule today</p>
+                            <a href="#timetable" class="text-link">View timetable →</a>
+                        </article>
+
+                        <article class="stat-card">
+                            <div class="stat-top">
+                                <span class="stat-icon orange">☷</span>
+                                <span class="stat-caption">Assignments</span>
+                            </div>
+                            <div class="stat-value" id="assignmentCount">0</div>
+                            <p class="stat-description" id="assignmentDesc">Pending assignments</p>
+                            <a href="#assignments" class="text-link">Manage tasks →</a>
+                        </article>
+
+                        <article class="stat-card">
+                            <div class="stat-top">
+                                <span class="stat-icon green">◎</span>
+                                <span class="stat-caption">Study goals</span>
+                            </div>
+                            <div class="stat-value" id="goalCount">0/0</div>
+                            <p class="stat-description" id="goalDesc">Goals completed</p>
+                            <a href="#study" class="text-link">View study goals →</a>
+                        </article>
+                    </div>
+                </section>
+
+                <div class="content-grid">
+                    <section class="panel" id="timetable">
+                        <div class="panel-heading">
+                            <div>
+                                <h2>Weekly timetable</h2>
+                                <p>Your scheduled classes</p>
+                            </div>
+                            <button class="secondary-button" data-action="add-class">+ Add class</button>
+                        </div>
+                        <div id="timetableContent">
+                            <div class="empty-state">
+                                <div class="empty-icon">◷</div>
+                                <h3>No classes added yet</h3>
+                                <p>Your timetable will appear here when you add your classes.</p>
+                                <button class="secondary-button" data-action="add-class">+ Add a class</button>
+                            </div>
+                        </div>
+                    </section>
+
+                    <section class="panel" id="assignments">
+                        <div class="panel-heading">
+                            <div>
+                                <h2>Assignments</h2>
+                                <p>Keep an eye on your deadlines</p>
+                            </div>
+                            <button class="secondary-button" data-action="add-assignment">+ Add task</button>
+                        </div>
+                        <div id="assignmentsContent">
+                            <div class="empty-state">
+                                <div class="empty-icon">✓</div>
+                                <h3>Nothing on your list</h3>
+                                <p>Add your assignments to keep track of upcoming deadlines.</p>
+                                <button class="secondary-button" data-action="add-assignment">+ Add assignment</button>
+                            </div>
+                        </div>
+                    </section>
+                </div>
+
+                <section class="panel attendance-panel" id="attendance">
+                    <div class="panel-heading">
+                        <div>
+                            <h2>Attendance tracker</h2>
+                            <p>Monitor your subject-wise attendance and targets.</p>
+                        </div>
+                        <button class="primary-button" data-action="add-subject">+ Add subject</button>
+                    </div>
+                    <div id="attendanceContent">
+                        <div class="attendance-empty">
+                            <div class="empty-icon">◉</div>
+                            <div>
+                                <h3>Your attendance journey starts here</h3>
+                                <p>Add a subject to calculate attendance, monitor your target and predict future percentages.</p>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
+                <section class="panel study-panel" id="study">
+                    <div class="panel-heading">
+                        <div>
+                            <h2>Study goals</h2>
+                            <p>Set focused targets for your study sessions.</p>
+                        </div>
+                        <button class="secondary-button" data-action="add-goal">+ Add goal</button>
+                    </div>
+                    <div id="studyGoalsContent">
+                        <div class="empty-state">
+                            <div class="empty-icon">◎</div>
+                            <h3>No study goals yet</h3>
+                            <p>Add a focused study goal and track your progress.</p>
+                            <button class="secondary-button" data-action="add-goal">+ Add Study Goal</button>
+                        </div>
+                    </div>
+                </section>
+
+                <section class="quick-actions section-block">
+                    <div class="section-heading">
+                        <div>
+                            <h2>Quick actions</h2>
+                            <p>Jump straight into your next task.</p>
+                        </div>
+                    </div>
+                    <div class="actions-grid">
+                        <button class="action-card" data-action="quick-attendance">
+                            <span class="action-icon purple">◷</span>
+                            <span><strong>Mark attendance</strong><small>Track a class</small></span>
+                            <span class="action-arrow">↗</span>
+                        </button>
+                        <button class="action-card" data-action="add-assignment">
+                            <span class="action-icon orange">☷</span>
+                            <span><strong>Add assignment</strong><small>Remember a deadline</small></span>
+                            <span class="action-arrow">↗</span>
+                        </button>
+                        <button class="action-card" data-action="add-class">
+                            <span class="action-icon blue">▦</span>
+                            <span><strong>Update timetable</strong><small>Plan your day</small></span>
+                            <span class="action-arrow">↗</span>
+                        </button>
+                        <button class="action-card" data-action="coming-soon">
+                            <span class="action-icon green">✳</span>
+                            <span><strong>AI Help Desk</strong><small>Planned in a future phase</small></span>
+                            <span class="action-arrow">↗</span>
+                        </button>
+                    </div>
+                </section>
+
+                <footer class="footer">
+                    <span>Campus Smart Assistant</span>
+                    <span>Built for students, one step at a time. ✦</span>
+                </footer>
+            </div>
+        </main>
+    </div>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+    <dialog class="app-dialog" id="appDialog">
+        <div id="dialogContent"></div>
+    </dialog>
+</body>
+</html>
