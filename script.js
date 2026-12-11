@@ -6,11 +6,23 @@
    Frontend prototype with local storage
 ======================================== */
 
-const STORAGE_KEY = "campusSmartAssistant_v1";
 const MODEL_CACHE_KEY = "campusSmartAssistant_models_v1";
-const DEFAULT_AI_PROXY_URL = "https://campus-assist-unorouter-proxy.vishesh-campus-assistant.workers.dev";
-const DEFAULT_AI_MODEL = "gemini-2.5-flash:free";
+const DEFAULT_AI_PROXY_URL = window.CampusStorage?.DEFAULT_AI_PROXY_URL
+    || "https://campus-assist-unorouter-proxy.vishesh-campus-assistant.workers.dev";
+const DEFAULT_AI_MODEL = window.CampusStorage?.DEFAULT_AI_MODEL || "gemini-2.5-flash:free";
 const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
+
+const CATEGORY_LABELS = {
+    all: "All Chat Models",
+    general: "General Chat",
+    coding: "Coding",
+    reasoning: "Reasoning",
+    vision: "Vision & Multimodal",
+    image: "Image Generation",
+    translation: "Translation",
+    embeddings: "Embeddings",
+    specialized: "Specialized Models"
+};
 
 const DEFAULT_DATA = {
     attendanceTarget: 75,
@@ -18,10 +30,12 @@ const DEFAULT_DATA = {
     timetable: [],
     assignments: [],
     studyGoals: [],
+    notes: [],
     aiSettings: {
         proxyUrl: DEFAULT_AI_PROXY_URL,
         proxyDisabled: false,
         model: DEFAULT_AI_MODEL,
+        selectedCategory: "all",
         autoFallback: true,
         includeAcademicContext: false
     },
@@ -29,13 +43,16 @@ const DEFAULT_DATA = {
     theme: "dark"
 };
 
-let appData = loadData();
+let appData = createInitialState();
 let toastTimer = null;
 let aiRequestInFlight = false;
 let aiLastUsedModel = "";
 let aiLastFallbackNotice = "";
+let aiAttachedImageDataUrl = "";
+let aiAttachedImageName = "";
 let aiCatalogueState = {
     models: [],
+    categories: [],
     loading: false,
     error: "",
     stale: false,
@@ -46,166 +63,52 @@ let aiCatalogueState = {
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 
+function createInitialState() {
+    const prefs = window.CampusStorage
+        ? window.CampusStorage.loadPreferences()
+        : structuredClone(DEFAULT_DATA);
+    return {
+        ...structuredClone(DEFAULT_DATA),
+        ...prefs,
+        aiSettings: {
+            ...structuredClone(DEFAULT_DATA.aiSettings),
+            ...(prefs.aiSettings || {})
+        }
+    };
+}
+
 function generateId() {
+    if (window.CampusStorage) {
+        return window.CampusStorage.generateId();
+    }
     if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
         return crypto.randomUUID();
     }
     return `id-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function sanitizeSubjects(items) {
-    if (!Array.isArray(items)) return [];
-    return items
-        .filter(item => item && typeof item === "object")
-        .map(item => {
-            const total = Math.max(0, Math.floor(Number(item.total) || 0));
-            const attended = Math.min(total, Math.max(0, Math.floor(Number(item.attended) || 0)));
-            return {
-                id: typeof item.id === "string" && item.id ? item.id : generateId(),
-                name: String(item.name ?? "").trim() || "Untitled Subject",
-                code: String(item.code ?? "").trim(),
-                total,
-                attended,
-                history: Array.isArray(item.history) ? item.history : []
-            };
-        });
-}
-
-function sanitizeTimetable(items) {
-    if (!Array.isArray(items)) return [];
-    return items
-        .filter(item => item && typeof item === "object")
-        .map(item => ({
-            id: typeof item.id === "string" && item.id ? item.id : generateId(),
-            name: String(item.name ?? "").trim() || "Untitled Class",
-            day: String(item.day ?? "Monday"),
-            startTime: String(item.startTime ?? "09:00"),
-            endTime: String(item.endTime ?? "10:00"),
-            room: String(item.room ?? "").trim()
-        }));
-}
-
-function sanitizeAssignments(items) {
-    if (!Array.isArray(items)) return [];
-    return items
-        .filter(item => item && typeof item === "object")
-        .map(item => ({
-            id: typeof item.id === "string" && item.id ? item.id : generateId(),
-            title: String(item.title ?? "").trim() || "Untitled Assignment",
-            subject: String(item.subject ?? "").trim(),
-            dueDate: String(item.dueDate ?? ""),
-            priority: ["Low", "Medium", "High"].includes(item.priority) ? item.priority : "Medium",
-            completed: Boolean(item.completed)
-        }));
-}
-
-function sanitizeStudyGoals(items) {
-    if (!Array.isArray(items)) return [];
-    return items
-        .filter(item => item && typeof item === "object")
-        .map(item => ({
-            id: typeof item.id === "string" && item.id ? item.id : generateId(),
-            title: String(item.title ?? "").trim() || "Untitled Goal",
-            minutes: Math.min(600, Math.max(5, Math.floor(Number(item.minutes) || 30))),
-            completed: Boolean(item.completed)
-        }));
-}
-
 function isValidProxyUrl(value) {
+    if (window.CampusStorage) {
+        return window.CampusStorage.isValidProxyUrl(value);
+    }
     if (!value) return false;
     try {
         const parsed = new URL(value);
         if (parsed.protocol === "https:") return true;
-        if (parsed.protocol === "http:" && (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1")) {
-            return true;
-        }
-        return false;
+        return parsed.protocol === "http:" && (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1");
     } catch {
         return false;
     }
 }
 
-function sanitizeAiSettings(raw) {
-    const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-    const proxyDisabled = Boolean(source.proxyDisabled);
-    const rawProxyUrl = String(source.proxyUrl ?? "").trim();
-    const resolvedProxyUrl = proxyDisabled
-        ? ""
-        : isValidProxyUrl(rawProxyUrl)
-            ? rawProxyUrl
-            : DEFAULT_AI_PROXY_URL;
-
-    let model = String(source.model ?? "").trim();
-    if (!model || !model.toLowerCase().endsWith(":free")) {
-        model = DEFAULT_AI_MODEL;
-    } else if (resolvedProxyUrl === DEFAULT_AI_PROXY_URL && model === "unorouter/glm-4.5-flash:free") {
-        model = DEFAULT_AI_MODEL;
+function saveData(storeSubset) {
+    if (window.CampusStorage) {
+        window.CampusStorage.persistAppData(appData, storeSubset);
+        updateStorageSummary();
+        return true;
     }
-
-    return {
-        proxyUrl: resolvedProxyUrl,
-        proxyDisabled,
-        model,
-        autoFallback: source.autoFallback !== false,
-        includeAcademicContext: Boolean(source.includeAcademicContext)
-    };
-}
-
-function sanitizeAiChatHistory(items) {
-    if (!Array.isArray(items)) return [];
-    return items
-        .filter(item => item && typeof item === "object" && (item.role === "user" || item.role === "assistant"))
-        .slice(-30)
-        .map(item => ({
-            id: typeof item.id === "string" && item.id ? item.id : generateId(),
-            role: item.role,
-            content: String(item.content ?? "").trim(),
-            model: typeof item.model === "string" ? item.model : "",
-            modelName: typeof item.modelName === "string" ? item.modelName : "",
-            fallbackUsed: Boolean(item.fallbackUsed),
-            timestamp: typeof item.timestamp === "string" ? item.timestamp : ""
-        }))
-        .filter(item => item.content.length > 0);
-}
-
-function loadData() {
     try {
-        const saved = localStorage.getItem(STORAGE_KEY);
-
-        if (!saved) {
-            return structuredClone(DEFAULT_DATA);
-        }
-
-        const parsed = JSON.parse(saved);
-
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            return structuredClone(DEFAULT_DATA);
-        }
-
-        const target = Number(parsed.attendanceTarget);
-        const validTarget = Number.isFinite(target) && target >= 1 && target <= 100 ? target : 75;
-
-        return {
-            ...structuredClone(DEFAULT_DATA),
-            ...parsed,
-            attendanceTarget: validTarget,
-            theme: parsed.theme === "light" ? "light" : "dark",
-            subjects: sanitizeSubjects(parsed.subjects),
-            timetable: sanitizeTimetable(parsed.timetable),
-            assignments: sanitizeAssignments(parsed.assignments),
-            studyGoals: sanitizeStudyGoals(parsed.studyGoals),
-            aiSettings: sanitizeAiSettings(parsed.aiSettings),
-            aiChatHistory: sanitizeAiChatHistory(parsed.aiChatHistory)
-        };
-    } catch (error) {
-        console.error("Could not load saved data:", error);
-        return structuredClone(DEFAULT_DATA);
-    }
-}
-
-function saveData() {
-    try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(appData));
+        localStorage.setItem("campusSmartAssistant_v1", JSON.stringify(appData));
         return true;
     } catch (error) {
         console.error("Could not save data:", error);
@@ -493,6 +396,20 @@ function field(name, label, type = "text", options = {}) {
                 <select id="${safeName}" name="${safeName}" ${required}>
                     ${choices}
                 </select>
+            </div>
+        `;
+    }
+
+    if (type === "textarea") {
+        return `
+            <div class="form-group">
+                <label for="${safeName}">${escapeHTML(label)}</label>
+                <textarea
+                    id="${safeName}"
+                    name="${safeName}"
+                    ${placeholder}
+                    ${required}
+                ></textarea>
             </div>
         `;
     }
@@ -1187,13 +1104,255 @@ function renderDashboardStats() {
     }
 }
 
+/* ========================================
+   STUDY NOTES (INDEXEDDB)
+======================================== */
+
+function openNoteDialog(existingNote = null) {
+    const isEdit = Boolean(existingNote);
+    const subjectNames = [...new Set(appData.subjects.map(s => s.name).filter(Boolean))];
+    const datalist = subjectNames.length
+        ? `<datalist id="noteSubjectSuggestions">${subjectNames.map(name => `<option value="${escapeHTML(name)}"></option>`).join("")}</datalist>`
+        : "";
+
+    openDialog(
+        isEdit ? "Edit Study Note" : "Add Study Note",
+        "Notes are saved persistently in IndexedDB on this browser.",
+        `
+            ${field("noteTitle", "Note title", "text", {
+                placeholder: "e.g. Binary Search Complexity"
+            })}
+            ${field("noteSubject", "Subject / category", "text", {
+                required: false,
+                placeholder: "e.g. Data Structures",
+                list: subjectNames.length ? "noteSubjectSuggestions" : ""
+            })}
+            ${datalist}
+            ${field("noteContent", "Note content", "textarea", {
+                placeholder: "Write key points, formulas, or exam revision notes..."
+            })}
+        `,
+        isEdit ? "Save Changes" : "Save Note",
+        values => {
+            const title = (values.noteTitle ?? "").trim();
+            const subject = (values.noteSubject ?? "").trim() || "General";
+            const content = (values.noteContent ?? "").trim();
+
+            if (!title) return "Please enter a note title.";
+            if (!content) return "Please enter note content.";
+
+            const now = new Date().toISOString();
+            if (isEdit) {
+                const target = appData.notes.find(n => n.id === existingNote.id);
+                if (target) {
+                    target.title = title;
+                    target.subject = subject;
+                    target.content = content;
+                    target.updatedAt = now;
+                }
+            } else {
+                appData.notes.unshift({
+                    id: generateId(),
+                    title,
+                    subject,
+                    content,
+                    createdAt: now,
+                    updatedAt: now
+                });
+            }
+
+            saveData(["notes"]);
+            renderNotes();
+            showToast(isEdit ? "Note updated." : "Note saved to IndexedDB.");
+        }
+    );
+
+    if (isEdit) {
+        const t = $("#noteTitle");
+        const s = $("#noteSubject");
+        const c = $("#noteContent");
+        if (t) t.value = existingNote.title || "";
+        if (s) s.value = existingNote.subject || "";
+        if (c) c.value = existingNote.content || "";
+    }
+}
+
+function deleteNote(noteId) {
+    const note = appData.notes.find(n => n.id === noteId);
+    if (!note) return;
+    appData.notes = appData.notes.filter(n => n.id !== noteId);
+    saveData(["notes"]);
+    renderNotes();
+    showToast("Note deleted.");
+}
+
+function renderNotes() {
+    const container = $("#notesContent");
+    if (!container) return;
+
+    const searchInput = $("#notesSearchInput");
+    const query = (searchInput?.value || "").trim().toLowerCase();
+    const notes = [...(appData.notes || [])].sort((a, b) =>
+        String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""))
+    );
+
+    if (notes.length === 0) {
+        container.innerHTML = `
+            <div class="empty-state">
+                <div class="empty-icon">▤</div>
+                <h3>No study notes yet</h3>
+                <p>Save lecture takeaways, formulas, or exam summaries locally in IndexedDB.</p>
+                <button class="secondary-button" type="button" data-action="add-note">+ Add Note</button>
+            </div>
+        `;
+        return;
+    }
+
+    const filtered = notes.filter(note =>
+        !query ||
+        note.title.toLowerCase().includes(query) ||
+        note.subject.toLowerCase().includes(query) ||
+        note.content.toLowerCase().includes(query)
+    );
+
+    if (filtered.length === 0) {
+        container.innerHTML = `<div class="model-empty">No notes match "${escapeHTML(query)}".</div>`;
+        return;
+    }
+
+    container.innerHTML = `
+        <div class="notes-grid">
+            ${filtered.map(note => `
+                <article class="note-card">
+                    <div class="note-card-header">
+                        <div>
+                            <div class="list-item-title">${escapeHTML(note.title)}</div>
+                            <div class="list-item-meta">${escapeHTML(note.subject || "General")}</div>
+                        </div>
+                        <div class="subject-actions">
+                            <button class="small-button" type="button" data-action="edit-note" data-id="${escapeHTML(note.id)}">Edit</button>
+                            <button class="small-button danger" type="button" data-action="delete-note" data-id="${escapeHTML(note.id)}">×</button>
+                        </div>
+                    </div>
+                    <p class="note-card-body">${escapeHTML(note.content)}</p>
+                </article>
+            `).join("")}
+        </div>
+    `;
+}
+
+/* ========================================
+   PERSISTENT STORAGE & BACKUPS
+======================================== */
+
+function updateStorageSummary() {
+    const summary = $("#storageSummary");
+    if (!summary) return;
+    const subjectsCount = (appData.subjects || []).length;
+    const classesCount = (appData.timetable || []).length;
+    const assignmentsCount = (appData.assignments || []).length;
+    const goalsCount = (appData.studyGoals || []).length;
+    const notesCount = (appData.notes || []).length;
+    const chatCount = (appData.aiChatHistory || []).length;
+    const modeLabel = appData.storageMode === "localstorage-fallback" ? "Fallback Storage" : "IndexedDB";
+
+    summary.textContent =
+        `${modeLabel}: ${subjectsCount} subject(s) · ${classesCount} class(es) · ${assignmentsCount} assignment(s) · ${goalsCount} goal(s) · ${notesCount} note(s) · ${chatCount} AI message(s)`;
+}
+
+function updateStorageStatusPill(state, detail) {
+    const pill = $("#storageStatusPill");
+    const text = $("#storageStatusText");
+    if (!pill || !text) return;
+    pill.classList.toggle("connected", state === "saved");
+    text.textContent = detail || (state === "saving" ? "Saving..." : "IndexedDB ready");
+}
+
+function exportAppBackup() {
+    if (!window.CampusStorage) return;
+    const json = window.CampusStorage.exportBackup(appData);
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const dateSlug = new Date().toISOString().slice(0, 10);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `CampusAssist_Backup_${dateSlug}.json`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    URL.revokeObjectURL(url);
+    showToast("Backup JSON exported.");
+}
+
+async function importAppBackupText(rawText) {
+    if (!window.CampusStorage) return;
+    openDialog(
+        "Import Backup",
+        "Choose how to restore this backup into IndexedDB.",
+        `
+            ${field("importMode", "Import mode", "select", {
+                choices: [
+                    { value: "merge", label: "Merge with existing records (prevent duplicates)" },
+                    { value: "replace", label: "Replace current records with backup" }
+                ]
+            })}
+        `,
+        "Restore Backup",
+        values => {
+            const mode = values.importMode === "replace" ? "replace" : "merge";
+            window.CampusStorage.importBackup(rawText, appData, mode)
+                .then(result => {
+                    appData = { ...result.data, storageMode: appData.storageMode };
+                    applyTheme();
+                    renderDashboard();
+                    showToast(
+                        `Backup restored (${result.counts.subjects} subjects, ${result.counts.notes} notes).`
+                    );
+                })
+                .catch(err => {
+                    showToast(err?.message || "Could not import backup.");
+                });
+        }
+    );
+}
+
+function confirmClearAllData() {
+    openDialog(
+        "Clear All Stored Data?",
+        "This permanently deletes all saved subjects, attendance history, timetable classes, assignments, study goals, notes, and AI chat history from IndexedDB.",
+        `
+            ${field("confirmDeleteText", "Type DELETE to confirm", "text", {
+                placeholder: "DELETE"
+            })}
+        `,
+        "Yes, Delete All Data",
+        values => {
+            if ((values.confirmDeleteText ?? "").trim().toUpperCase() !== "DELETE") {
+                return "Please type DELETE to confirm clearing your data.";
+            }
+
+            if (window.CampusStorage) {
+                window.CampusStorage.clearAllData(appData).then(cleared => {
+                    appData = { ...cleared, storageMode: appData.storageMode };
+                    aiLastUsedModel = "";
+                    aiLastFallbackNotice = "";
+                    renderDashboard();
+                    showToast("All stored data cleared.");
+                });
+            }
+        }
+    );
+}
+
 function renderDashboard() {
     renderDashboardStats();
     renderAttendance();
     renderTimetable();
     renderAssignments();
     renderStudyGoals();
+    renderNotes();
     renderAiHelpDesk();
+    updateStorageSummary();
 }
 
 /* ========================================
@@ -1267,16 +1426,20 @@ function formatAiModelName(modelId) {
         .join(" ");
 }
 
-function resolveModelsUrl(proxyUrl) {
+function resolveWorkerRouteUrl(proxyUrl, routeName) {
     const url = new URL(proxyUrl);
     if (url.pathname === "/" || url.pathname === "") {
-        url.pathname = "/models";
+        url.pathname = routeName === "chat" ? "/" : `/${routeName}`;
     } else if (url.pathname.endsWith("/api/chat")) {
-        url.searchParams.set("route", "models");
+        if (routeName !== "chat") {
+            url.searchParams.set("route", routeName);
+        }
     } else if (url.pathname.endsWith("/chat")) {
-        url.pathname = url.pathname.replace(/\/chat$/, "/models");
-    } else {
-        url.pathname = `${url.pathname.replace(/\/+$/, "")}/models`;
+        url.pathname = routeName === "chat"
+            ? url.pathname
+            : url.pathname.replace(/\/chat$/, `/${routeName}`);
+    } else if (routeName !== "chat") {
+        url.pathname = `${url.pathname.replace(/\/+$/, "")}/${routeName}`;
     }
     return url.toString();
 }
@@ -1305,8 +1468,86 @@ function writeCachedModels(proxyUrl, models, fetchedAt) {
             JSON.stringify({ proxyUrl, models, fetchedAt })
         );
     } catch {
-        // Ignore sessionStorage quota issues; in-memory cache remains active.
+        // Ignore sessionStorage quota issues.
     }
+}
+
+const CLIENT_NSFW_PATTERN = /(nsfw|uncensored|erotic|erotica|lewd|hentai|porn|xxx|18\+|adult-only|explicit|nudity|fetish|pony|ntr-mix|stheno|fustercluck)/i;
+const CLIENT_EMBEDDING_PATTERN = /(^voyage-|^text-embedding|^bge-|^e5-|^gte-|embed|embedding|rerank)/i;
+const CLIENT_IMAGE_PATTERN = /(dall-e|imagen|flux|stable-diffusion|sdxl|midjourney|recraft|ideogram|image-gen|txt2img|kolors|hidream|agnes-image|absolutereality|albedobase-xl|anything-v5|deliberate|dreamshaper|flat-2d-animerge|icbinp|juggernaut-xl|nova-anime-xl|quiet-goodnight-xl|rev-animated)/i;
+const CLIENT_TRANSLATE_PATTERN = /(translate|translation)/i;
+const CLIENT_CODING_PATTERN = /(coder|codestral|swe-|tagflow-code|devstral|starcoder|codellama)/i;
+const CLIENT_VISION_PATTERN = /(-vl\b|vl-|4\.6v|minicpm|vision|multimodal)/i;
+const CLIENT_MULTIMODAL_FAMILY_PATTERN = /^(gemini-(2\.5|3(\.\d+)?)-flash|gpt-(4o|4\.1|5|6))/i;
+const CLIENT_REASONING_PATTERN = /(reasoning|calibration|\bqwq\b|\bo[134]\b|thinking|deepseek-v4|intern-s1-pro|intern-s2-preview-397b|nemotron-3-ultra|mercury-decide)/i;
+const CLIENT_SPECIALIZED_PATTERN = /(safeguard|dots-3-note|jais|typhoon|plamo|sea-lion|allam|homura|nailong|darksoul|luminous|meromero|moonlight|nevoria|violet-lotus|chimerax|robotics|moderation)/i;
+
+const PREFERRED_GENERAL_MODELS = [
+    "gemini-2.5-flash:free",
+    "gemini-3-flash:free",
+    "gemini-2.5-flash-lite:free",
+    "gemini-3.5-flash:free",
+    "gpt-4o-mini:free",
+    "gpt-4.1-mini:free",
+    "gpt-5-mini:free",
+    "gemma-4-31b:free",
+    "glm-4.5-flash:free",
+    "llama-3.1-8b:free",
+    "mistral-small:free"
+];
+
+function inferClientModelMeta(id) {
+    let category = "general";
+    let endpointType = "chat";
+    const capabilities = [];
+
+    if (CLIENT_EMBEDDING_PATTERN.test(id)) {
+        category = "embeddings";
+        endpointType = "embeddings";
+        capabilities.push("embeddings");
+    } else if (CLIENT_IMAGE_PATTERN.test(id) && !CLIENT_VISION_PATTERN.test(id)) {
+        category = "image";
+        endpointType = "images";
+        capabilities.push("imageGen");
+    } else if (CLIENT_TRANSLATE_PATTERN.test(id)) {
+        category = "translation";
+        capabilities.push("chat", "translation");
+    } else if (CLIENT_CODING_PATTERN.test(id)) {
+        category = "coding";
+        capabilities.push("chat", "coding");
+    } else if (CLIENT_VISION_PATTERN.test(id)) {
+        category = "vision";
+        capabilities.push("chat", "vision");
+    } else if (CLIENT_REASONING_PATTERN.test(id)) {
+        category = "reasoning";
+        capabilities.push("chat", "reasoning");
+    } else if (CLIENT_SPECIALIZED_PATTERN.test(id)) {
+        category = "specialized";
+        capabilities.push("chat", "specialized");
+    } else {
+        category = "general";
+        capabilities.push("chat");
+        if (CLIENT_MULTIMODAL_FAMILY_PATTERN.test(id)) {
+            capabilities.push("vision");
+        }
+    }
+
+    return {
+        category,
+        categoryLabel: CATEGORY_LABELS[category] || "General Chat",
+        endpointType,
+        capabilities
+    };
+}
+
+function pickPreferredChatModel(models) {
+    for (const preferredId of PREFERRED_GENERAL_MODELS) {
+        const hit = models.find(item => item.id === preferredId && item.endpointType === "chat");
+        if (hit) return hit;
+    }
+    return models.find(item => item.endpointType === "chat" && item.category === "general")
+        || models.find(item => item.endpointType === "chat")
+        || models[0];
 }
 
 function sanitizeCatalogueModels(rawModels) {
@@ -1318,14 +1559,33 @@ function sanitizeCatalogueModels(rawModels) {
         if (!item || typeof item !== "object") continue;
         const id = typeof item.id === "string" ? item.id.trim() : "";
         if (!id || !id.toLowerCase().endsWith(":free") || item.available === false) continue;
+        if (CLIENT_NSFW_PATTERN.test(`${id} ${String(item.name || "")}`)) continue;
         if (seen.has(id)) continue;
         seen.add(id);
+
+        const inferred = inferClientModelMeta(id);
+        const hasServerCategory = Boolean(item.category && CATEGORY_LABELS[item.category]);
+        const category = hasServerCategory ? item.category : inferred.category;
+        const endpointType = ["chat", "images", "embeddings"].includes(item.endpointType)
+            ? item.endpointType
+            : inferred.endpointType;
+        const capabilities = Array.isArray(item.capabilities) && item.capabilities.length
+            ? item.capabilities.map(c => String(c))
+            : inferred.capabilities;
 
         list.push({
             id,
             name: typeof item.name === "string" && item.name.trim()
                 ? item.name.trim()
                 : formatAiModelName(id),
+            category,
+            categoryLabel: item.categoryLabel || CATEGORY_LABELS[category] || "General Chat",
+            capabilities,
+            endpointType,
+            description: typeof item.description === "string" && item.description
+                ? item.description
+                : `${CATEGORY_LABELS[category] || "General Chat"} free model.`,
+            verifiedVia: typeof item.verifiedVia === "string" ? item.verifiedVia : "live-catalog",
             available: true,
             status: typeof item.status === "string" && item.status ? item.status : "online",
             isDefault: id === DEFAULT_AI_MODEL || Boolean(item.isDefault)
@@ -1335,6 +1595,64 @@ function sanitizeCatalogueModels(rawModels) {
     return list;
 }
 
+function getModelMetadata(modelId) {
+    const found = aiCatalogueState.models.find(item => item.id === modelId);
+    if (found) return found;
+
+    return {
+        id: modelId || DEFAULT_AI_MODEL,
+        name: formatAiModelName(modelId || DEFAULT_AI_MODEL),
+        category: "general",
+        categoryLabel: CATEGORY_LABELS.general,
+        capabilities: modelId === DEFAULT_AI_MODEL ? ["chat", "vision"] : ["chat"],
+        endpointType: "chat",
+        description: "Default free academic chat model.",
+        verifiedVia: "default",
+        available: true,
+        status: "online",
+        isDefault: (modelId || DEFAULT_AI_MODEL) === DEFAULT_AI_MODEL
+    };
+}
+
+function formatCapabilityLabel(cap) {
+    switch (cap) {
+        case "chat": return "Text Chat";
+        case "coding": return "Coding";
+        case "reasoning": return "Reasoning";
+        case "vision": return "Vision";
+        case "imageGen": return "Image Gen";
+        case "translation": return "Translation";
+        case "embeddings": return "Embeddings";
+        case "specialized": return "Specialized";
+        default: return cap;
+    }
+}
+
+function getDisplayCatalogueList() {
+    if (aiCatalogueState.models.length > 0) {
+        return aiCatalogueState.models;
+    }
+
+    const currentId = appData.aiSettings?.model || DEFAULT_AI_MODEL;
+    const list = [getModelMetadata(DEFAULT_AI_MODEL)];
+    if (currentId !== DEFAULT_AI_MODEL && currentId.toLowerCase().endsWith(":free")) {
+        list.push(getModelMetadata(currentId));
+    }
+    return list;
+}
+
+function getCategoryFilteredModels(category = appData.aiSettings?.selectedCategory || "all") {
+    const all = getDisplayCatalogueList();
+    if (category === "all") {
+        // Never mix image-generation or embedding models into the normal text-chat selector.
+        return all.filter(item => item.endpointType === "chat");
+    }
+    if (category === "vision") {
+        return all.filter(item => item.endpointType === "chat" && (item.category === "vision" || item.capabilities.includes("vision")));
+    }
+    return all.filter(item => item.category === category);
+}
+
 async function fetchAvailableModels({ force = false, quiet = true } = {}) {
     const settings = appData.aiSettings || DEFAULT_DATA.aiSettings;
     const proxyUrl = settings.proxyUrl;
@@ -1342,6 +1660,7 @@ async function fetchAvailableModels({ force = false, quiet = true } = {}) {
     if (settings.proxyDisabled || !isValidProxyUrl(proxyUrl)) {
         aiCatalogueState = {
             models: [],
+            categories: [],
             loading: false,
             error: "",
             stale: false,
@@ -1369,6 +1688,7 @@ async function fetchAvailableModels({ force = false, quiet = true } = {}) {
         if (sessionCached && sessionCached.models.length > 0) {
             aiCatalogueState = {
                 models: sanitizeCatalogueModels(sessionCached.models),
+                categories: [],
                 loading: false,
                 error: "",
                 stale: false,
@@ -1395,7 +1715,7 @@ async function fetchAvailableModels({ force = false, quiet = true } = {}) {
     const timeoutId = setTimeout(() => controller.abort(), 12000);
 
     try {
-        let modelsUrl = resolveModelsUrl(proxyUrl);
+        let modelsUrl = resolveWorkerRouteUrl(proxyUrl, "models");
         if (force) {
             const urlObj = new URL(modelsUrl);
             urlObj.searchParams.set("refresh", "1");
@@ -1422,8 +1742,9 @@ async function fetchAvailableModels({ force = false, quiet = true } = {}) {
         if (models.length === 0) {
             aiCatalogueState = {
                 models: [],
+                categories: Array.isArray(data?.categories) ? data.categories : [],
                 loading: false,
-                error: "No compatible free text models were returned. Using default model.",
+                error: "No compatible free models were returned. Using default model.",
                 stale: false,
                 fetchedAt: now,
                 proxyUrl
@@ -1431,6 +1752,7 @@ async function fetchAvailableModels({ force = false, quiet = true } = {}) {
         } else {
             aiCatalogueState = {
                 models,
+                categories: Array.isArray(data?.categories) ? data.categories : [],
                 loading: false,
                 error: "",
                 stale: Boolean(data?.stale),
@@ -1441,13 +1763,15 @@ async function fetchAvailableModels({ force = false, quiet = true } = {}) {
 
             const currentExists = models.some(item => item.id === appData.aiSettings.model);
             if (!currentExists) {
-                const fallbackDefault = models.find(item => item.id === DEFAULT_AI_MODEL) || models[0];
-                appData.aiSettings.model = fallbackDefault.id;
-                saveData();
+                const fallbackDefault = pickPreferredChatModel(models);
+                if (fallbackDefault) {
+                    appData.aiSettings.model = fallbackDefault.id;
+                    saveData();
+                }
             }
 
             if (!quiet) {
-                showToast(`Loaded ${models.length} compatible free model(s).`);
+                showToast(`Loaded ${models.length} verified free model(s).`);
             }
         }
     } catch (error) {
@@ -1468,33 +1792,6 @@ async function fetchAvailableModels({ force = false, quiet = true } = {}) {
         if (refreshBtn) refreshBtn.disabled = false;
         renderAiHelpDesk();
     }
-}
-
-function getDisplayCatalogueList() {
-    if (aiCatalogueState.models.length > 0) {
-        return aiCatalogueState.models;
-    }
-
-    const currentId = appData.aiSettings?.model || DEFAULT_AI_MODEL;
-    const list = [
-        {
-            id: DEFAULT_AI_MODEL,
-            name: formatAiModelName(DEFAULT_AI_MODEL),
-            available: true,
-            status: "default",
-            isDefault: true
-        }
-    ];
-    if (currentId !== DEFAULT_AI_MODEL && currentId.toLowerCase().endsWith(":free")) {
-        list.push({
-            id: currentId,
-            name: formatAiModelName(currentId),
-            available: true,
-            status: "saved",
-            isDefault: false
-        });
-    }
-    return list;
 }
 
 function closeModelDropdown(restoreFocus = false) {
@@ -1523,25 +1820,117 @@ function openModelDropdown() {
     }
 }
 
-function selectAiModel(modelId) {
-    if (!modelId || !modelId.toLowerCase().endsWith(":free")) return;
-    appData.aiSettings.model = modelId;
+function selectAiCategory(categoryId) {
+    if (!CATEGORY_LABELS[categoryId]) return;
+    appData.aiSettings.selectedCategory = categoryId;
+
+    const categoryModels = getCategoryFilteredModels(categoryId);
+    const currentMeta = getModelMetadata(appData.aiSettings.model);
+    const currentMatches =
+        categoryModels.some(m => m.id === currentMeta.id) ||
+        (categoryId === "all" && currentMeta.endpointType === "chat");
+
+    if (!currentMatches && categoryModels.length > 0) {
+        const preferred = categoryModels.find(m => m.id === DEFAULT_AI_MODEL) || categoryModels[0];
+        appData.aiSettings.model = preferred.id;
+    }
+
+    aiLastFallbackNotice = "";
+    setAiError("");
+    saveData();
+    renderAiHelpDesk();
+}
+
+function autoSelectModelForCategory() {
+    const category = appData.aiSettings?.selectedCategory || "all";
+    const candidates = getCategoryFilteredModels(category);
+    if (candidates.length === 0) {
+        showToast(`No online free models are currently available in ${CATEGORY_LABELS[category] || "this category"}.`);
+        return;
+    }
+
+    const recommended =
+        category === "all" || category === "general"
+            ? pickPreferredChatModel(candidates)
+            : candidates[0];
+
+    appData.aiSettings.model = recommended.id;
     aiLastFallbackNotice = "";
     aiLastUsedModel = "";
     saveData();
+    renderAiHelpDesk();
+    showToast(`Auto-selected: ${recommended.name}`);
+}
+
+function selectAiModel(modelId) {
+    if (!modelId || !modelId.toLowerCase().endsWith(":free")) return;
+    const meta = getModelMetadata(modelId);
+
+    if (aiAttachedImageDataUrl && !meta.capabilities.includes("vision")) {
+        clearVisionAttachment();
+        showToast("Removed attached image because the selected model is text-only.");
+    }
+
+    appData.aiSettings.model = modelId;
+    if (meta.endpointType === "images") {
+        appData.aiSettings.selectedCategory = "image";
+    } else if (meta.endpointType === "embeddings") {
+        appData.aiSettings.selectedCategory = "embeddings";
+    }
+    aiLastFallbackNotice = "";
+    aiLastUsedModel = "";
+    setAiError("");
+    saveData();
     closeModelDropdown(true);
     renderAiHelpDesk();
-    showToast(`Model selected: ${formatAiModelName(modelId)}`);
+    showToast(`Model selected: ${meta.name}`);
+}
+
+function clearVisionAttachment() {
+    aiAttachedImageDataUrl = "";
+    aiAttachedImageName = "";
+    const fileInput = $("#aiVisionFileInput");
+    if (fileInput) fileInput.value = "";
+    renderVisionBar();
+}
+
+function renderVisionBar() {
+    const settings = appData.aiSettings || DEFAULT_DATA.aiSettings;
+    const meta = getModelMetadata(settings.model);
+    const bar = $("#aiVisionBar");
+    const label = $("#aiVisionFileLabel");
+    const clearBtn = $("#aiVisionClearBtn");
+
+    if (!bar) return;
+    const supportsVision = meta.endpointType === "chat" && meta.capabilities.includes("vision");
+    bar.hidden = !supportsVision;
+
+    if (label) {
+        label.textContent = aiAttachedImageName ? `Attached: ${aiAttachedImageName}` : "No image attached";
+    }
+    if (clearBtn) {
+        clearBtn.hidden = !aiAttachedImageDataUrl;
+    }
 }
 
 function renderModelPicker() {
     const settings = appData.aiSettings || DEFAULT_DATA.aiSettings;
     const isConnected = !settings.proxyDisabled && isValidProxyUrl(settings.proxyUrl);
+    const selectedCategory = CATEGORY_LABELS[settings.selectedCategory] ? settings.selectedCategory : "all";
     const selectedId = settings.model || DEFAULT_AI_MODEL;
-    const selectedName = formatAiModelName(selectedId);
+    const selectedMeta = getModelMetadata(selectedId);
+
+    $$("[data-ai-category]").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.aiCategory === selectedCategory);
+    });
+
+    const catLabelEl = $("#aiSelectedCategoryLabel");
+    if (catLabelEl) {
+        catLabelEl.textContent = selectedMeta.categoryLabel || CATEGORY_LABELS[selectedCategory];
+    }
 
     const nameEl = $("#aiSelectedModelName");
-    if (nameEl) nameEl.textContent = selectedName;
+    if (nameEl) nameEl.textContent = selectedMeta.name;
 
     const badgeEl = $("#aiSelectedModelBadge");
     if (badgeEl) {
@@ -1560,18 +1949,32 @@ function renderModelPicker() {
         }
     }
 
+    const descEl = $("#aiSelectedDescription");
+    if (descEl) {
+        descEl.textContent = selectedMeta.description || CATEGORY_LABELS[selectedMeta.category];
+    }
+
+    const capsEl = $("#aiSelectedCapabilities");
+    if (capsEl) {
+        capsEl.innerHTML = (selectedMeta.capabilities || ["chat"])
+            .map(cap => `<span class="ai-cap-chip">${escapeHTML(formatCapabilityLabel(cap))}</span>`)
+            .join("");
+    }
+
     const statusEl = $("#aiCatalogueStatus");
-    const catalogueList = getDisplayCatalogueList();
+    const categoryModels = getCategoryFilteredModels(selectedCategory);
     if (statusEl) {
         if (!isConnected) {
             statusEl.textContent = "Connect a proxy to fetch live free models.";
         } else if (aiCatalogueState.loading) {
-            statusEl.textContent = "Loading compatible free text models...";
+            statusEl.textContent = "Loading live free models...";
         } else if (aiCatalogueState.error) {
             statusEl.textContent = aiCatalogueState.error;
+        } else if (categoryModels.length === 0) {
+            statusEl.textContent = `No online free models currently available in ${CATEGORY_LABELS[selectedCategory]}.`;
         } else {
             const staleNote = aiCatalogueState.stale ? " (cached)" : "";
-            statusEl.textContent = `${catalogueList.length} compatible free model(s) online${staleNote}`;
+            statusEl.textContent = `${categoryModels.length} model(s) in ${CATEGORY_LABELS[selectedCategory]}${staleNote}`;
         }
     }
 
@@ -1580,14 +1983,19 @@ function renderModelPicker() {
 
     const searchEl = $("#aiModelSearch");
     const query = (searchEl?.value || "").trim().toLowerCase();
-    const filtered = catalogueList.filter(item =>
+    const filtered = categoryModels.filter(item =>
         !query ||
         item.name.toLowerCase().includes(query) ||
-        item.id.toLowerCase().includes(query)
+        item.id.toLowerCase().includes(query) ||
+        (item.categoryLabel || "").toLowerCase().includes(query) ||
+        (item.description || "").toLowerCase().includes(query)
     );
 
     if (filtered.length === 0) {
-        listEl.innerHTML = `<div class="model-empty">No free chat models match "${escapeHTML(query)}".</div>`;
+        const emptyMsg = categoryModels.length === 0
+            ? `No verified online free models in ${CATEGORY_LABELS[selectedCategory]} right now.`
+            : `No models in ${CATEGORY_LABELS[selectedCategory]} match "${escapeHTML(query)}".`;
+        listEl.innerHTML = `<div class="model-empty">${emptyMsg}</div>`;
         return;
     }
 
@@ -1604,7 +2012,7 @@ function renderModelPicker() {
             >
                 <span class="model-option-info">
                     <span class="model-option-name">${isSelected ? "✓ " : ""}${escapeHTML(item.name)}</span>
-                    <span class="model-option-id">${escapeHTML(item.id)}</span>
+                    <span class="model-option-id">${escapeHTML(item.id)} · ${escapeHTML(item.categoryLabel || "")}</span>
                 </span>
                 <span class="model-option-status">${escapeHTML(statusLabel)}</span>
             </button>
@@ -1648,6 +2056,7 @@ function configureAiHelpDesk() {
             } else if (!proxyUrl) {
                 aiCatalogueState = {
                     models: [],
+                    categories: [],
                     loading: false,
                     error: "",
                     stale: false,
@@ -1657,11 +2066,7 @@ function configureAiHelpDesk() {
                 renderAiHelpDesk();
             }
 
-            showToast(
-                proxyUrl
-                    ? "UnoRouter proxy endpoint saved."
-                    : "Proxy disconnected."
-            );
+            showToast(proxyUrl ? "UnoRouter proxy endpoint saved." : "Proxy disconnected.");
         }
     );
 
@@ -1688,7 +2093,7 @@ function clearAiChat() {
     appData.aiChatHistory = [];
     aiLastUsedModel = "";
     aiLastFallbackNotice = "";
-    saveData();
+    saveData(["aiChatHistory"]);
     setAiError("");
     renderAiHelpDesk();
     showToast("AI Help Desk conversation cleared.");
@@ -1697,8 +2102,9 @@ function clearAiChat() {
 function renderAiHelpDesk() {
     const settings = appData.aiSettings || DEFAULT_DATA.aiSettings;
     const isConnected = !settings.proxyDisabled && isValidProxyUrl(settings.proxyUrl);
+    const selectedCategory = CATEGORY_LABELS[settings.selectedCategory] ? settings.selectedCategory : "all";
     const selectedId = settings.model || DEFAULT_AI_MODEL;
-    const selectedName = formatAiModelName(selectedId);
+    const selectedMeta = getModelMetadata(selectedId);
 
     const statusPill = $("#aiStatusPill");
     const statusText = $("#aiStatusText");
@@ -1723,12 +2129,39 @@ function renderAiHelpDesk() {
         fallbackNoticeEl.hidden = !aiLastFallbackNotice;
     }
 
+    // Switch visible workspace cleanly based on active category / model endpointType.
+    const isImageMode = selectedCategory === "image" || selectedMeta.endpointType === "images";
+    const isEmbeddingsMode = !isImageMode && (selectedCategory === "embeddings" || selectedMeta.endpointType === "embeddings");
+
+    const chatWorkspace = $("#aiChatWorkspace");
+    const imageWorkspace = $("#aiImageWorkspace");
+    const embeddingsWorkspace = $("#aiEmbeddingsWorkspace");
+    if (chatWorkspace) chatWorkspace.hidden = isImageMode || isEmbeddingsMode;
+    if (imageWorkspace) imageWorkspace.hidden = !isImageMode;
+    if (embeddingsWorkspace) embeddingsWorkspace.hidden = !isEmbeddingsMode;
+
+    const imageMeta = $("#aiImageStatusMeta");
+    if (imageMeta && isImageMode) {
+        const imageModels = getCategoryFilteredModels("image");
+        imageMeta.textContent = imageModels.length > 0
+            ? `Image model: ${selectedMeta.name} (${selectedId})`
+            : "No verified free image-generation models are currently online in UnoRouter.";
+    }
+
+    const embMeta = $("#aiEmbeddingsMeta");
+    if (embMeta && isEmbeddingsMode) {
+        const embModels = getCategoryFilteredModels("embeddings");
+        embMeta.textContent = embModels.length > 0
+            ? `Embedding model: ${selectedMeta.name} (${selectedId})`
+            : "No verified free embedding models are currently online in UnoRouter.";
+    }
+
     const modelMeta = $("#aiModelMeta");
     if (modelMeta) {
         const lastUsedNote = aiLastUsedModel && aiLastUsedModel !== selectedId
             ? ` · Last used: ${formatAiModelName(aiLastUsedModel)}`
             : "";
-        modelMeta.textContent = `Selected: ${selectedName} (${selectedId})${lastUsedNote}`;
+        modelMeta.textContent = `Selected: ${selectedMeta.name} (${selectedId})${lastUsedNote}`;
     }
 
     const contextToggle = $("#aiContextToggle");
@@ -1742,6 +2175,7 @@ function renderAiHelpDesk() {
     }
 
     renderModelPicker();
+    renderVisionBar();
 
     const container = $("#aiChatMessages");
     if (!container) return;
@@ -1753,7 +2187,7 @@ function renderAiHelpDesk() {
                 <h3>${isConnected ? "Ask your first academic question" : "AI Help Desk is disconnected"}</h3>
                 <p>
                     ${isConnected
-                        ? "Choose any compatible free model above, ask coursework questions, plan study sessions, or paste notes to summarize."
+                        ? "Filter by category, select a compatible free model, or paste notes to summarize."
                         : "Click Connect Proxy above to reconnect the shared Cloudflare Worker or your custom endpoint."}
                 </p>
             </div>
@@ -1805,8 +2239,24 @@ async function sendAiPrompt(rawPrompt) {
     }
 
     const selectedModel = settings.model || DEFAULT_AI_MODEL;
+    const selectedMeta = getModelMetadata(selectedModel);
+
     if (!selectedModel.toLowerCase().endsWith(":free")) {
         setAiError("Only free-tier models are allowed in this Model Hub.");
+        return;
+    }
+
+    if (selectedMeta.endpointType !== "chat") {
+        setAiError(
+            selectedMeta.endpointType === "images"
+                ? "Image generation models cannot be used in text chat."
+                : "Embedding models cannot be used in text chat."
+        );
+        return;
+    }
+
+    if (aiAttachedImageDataUrl && !selectedMeta.capabilities.includes("vision")) {
+        setAiError("Text-only models cannot process images. Select a Vision & Multimodal model.");
         return;
     }
 
@@ -1821,19 +2271,24 @@ async function sendAiPrompt(rawPrompt) {
         sendButton.textContent = "Thinking...";
     }
 
+    const displayPrompt = aiAttachedImageName
+        ? `${prompt}\n[Attached image: ${aiAttachedImageName}]`
+        : prompt;
+
     const userEntry = {
         id: generateId(),
         role: "user",
-        content: prompt,
+        content: displayPrompt,
         model: "",
         modelName: "",
         fallbackUsed: false,
         timestamp: new Date().toISOString()
     };
 
+    const attachedImageSnapshot = aiAttachedImageDataUrl;
     const previousHistory = [...appData.aiChatHistory];
     appData.aiChatHistory = [...previousHistory, userEntry].slice(-30);
-    saveData();
+    saveData(["aiChatHistory"]);
     renderAiHelpDesk();
     if (input) input.value = "";
 
@@ -1841,18 +2296,29 @@ async function sendAiPrompt(rawPrompt) {
     const timeoutId = setTimeout(() => controller.abort(), 55000);
 
     try {
-        const requestMessages = appData.aiChatHistory
-            .slice(-12)
+        const historySlice = previousHistory
+            .slice(-11)
             .map(item => ({ role: item.role, content: item.content }));
+
+        const latestMessage = attachedImageSnapshot
+            ? {
+                role: "user",
+                content: [
+                    { type: "text", text: prompt },
+                    { type: "image_url", image_url: { url: attachedImageSnapshot } }
+                ]
+            }
+            : { role: "user", content: prompt };
 
         const payload = {
             model: selectedModel,
             autoFallback: settings.autoFallback !== false,
-            messages: requestMessages,
+            messages: [...historySlice, latestMessage],
             systemContext: settings.includeAcademicContext ? buildAcademicContextSummary() : ""
         };
 
-        const response = await fetch(settings.proxyUrl, {
+        const chatUrl = resolveWorkerRouteUrl(settings.proxyUrl, "chat");
+        const response = await fetch(chatUrl, {
             method: "POST",
             signal: controller.signal,
             headers: { "Content-Type": "application/json" },
@@ -1903,12 +2369,15 @@ async function sendAiPrompt(rawPrompt) {
             }
         ].slice(-30);
 
-        saveData();
+        if (attachedImageSnapshot) {
+            clearVisionAttachment();
+        }
+        saveData(["aiChatHistory"]);
         renderAiHelpDesk();
     } catch (error) {
         appData.aiChatHistory = previousHistory;
         aiLastFallbackNotice = "";
-        saveData();
+        saveData(["aiChatHistory"]);
         renderAiHelpDesk();
         if (input) input.value = prompt;
 
@@ -1929,6 +2398,152 @@ async function sendAiPrompt(rawPrompt) {
     }
 }
 
+async function sendImagePrompt(rawPrompt) {
+    if (aiRequestInFlight) return;
+    const prompt = String(rawPrompt ?? "").trim();
+    if (!prompt || prompt.length > 1000) {
+        setAiError("Enter an image prompt between 1 and 1000 characters.");
+        return;
+    }
+
+    const settings = appData.aiSettings || DEFAULT_DATA.aiSettings;
+    if (settings.proxyDisabled || !isValidProxyUrl(settings.proxyUrl)) {
+        setAiError("Connect a proxy URL first to generate images.");
+        return;
+    }
+
+    const selectedMeta = getModelMetadata(settings.model);
+    if (selectedMeta.endpointType !== "images") {
+        setAiError("Select a verified Image Generation model first.");
+        return;
+    }
+
+    setAiError("");
+    aiLastFallbackNotice = "";
+    aiRequestInFlight = true;
+    const btn = $("#aiImageGenerateBtn");
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Generating...";
+    }
+
+    try {
+        const imagesUrl = resolveWorkerRouteUrl(settings.proxyUrl, "images");
+        const response = await fetch(imagesUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                model: selectedMeta.id,
+                autoFallback: settings.autoFallback !== false,
+                prompt
+            })
+        });
+        const data = await response.json().catch(() => null);
+        if (!response.ok) {
+            if (response.status === 404 || response.status === 405) {
+                throw new Error("This proxy deployment does not support /images yet. Redeploy the updated Cloudflare Worker to enable Image Generation.");
+            }
+            throw new Error(data?.error || `Image generation returned HTTP ${response.status}.`);
+        }
+
+        const images = Array.isArray(data?.images) ? data.images : [];
+        const resultsEl = $("#aiImageResults");
+        if (resultsEl) {
+            resultsEl.innerHTML = images.map(src => `
+                <article class="ai-generated-card">
+                    <img src="${escapeHTML(src)}" alt="${escapeHTML(prompt)}">
+                    <div class="list-item-meta">${escapeHTML(data?.modelName || selectedMeta.name)}</div>
+                </article>
+            `).join("");
+        }
+
+        aiLastFallbackNotice = data?.fallbackUsed ? (data?.notice || "") : "";
+        renderAiHelpDesk();
+    } catch (error) {
+        setAiError(error?.message || "Could not generate image.");
+    } finally {
+        aiRequestInFlight = false;
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = "Generate Image";
+        }
+    }
+}
+
+async function sendEmbeddingInput(rawInput) {
+    if (aiRequestInFlight) return;
+    const text = String(rawInput ?? "").trim();
+    if (!text || text.length > 4000) {
+        setAiError("Enter text between 1 and 4000 characters to generate embeddings.");
+        return;
+    }
+
+    const settings = appData.aiSettings || DEFAULT_DATA.aiSettings;
+    if (settings.proxyDisabled || !isValidProxyUrl(settings.proxyUrl)) {
+        setAiError("Connect a proxy URL first to generate embeddings.");
+        return;
+    }
+
+    const selectedMeta = getModelMetadata(settings.model);
+    if (selectedMeta.endpointType !== "embeddings") {
+        setAiError("Select an Embedding model first.");
+        return;
+    }
+
+    setAiError("");
+    aiLastFallbackNotice = "";
+    aiRequestInFlight = true;
+    const btn = $("#aiEmbeddingsBtn");
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Computing...";
+    }
+
+    try {
+        const embeddingsUrl = resolveWorkerRouteUrl(settings.proxyUrl, "embeddings");
+        const response = await fetch(embeddingsUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                model: selectedMeta.id,
+                autoFallback: settings.autoFallback !== false,
+                input: text
+            })
+        });
+        const data = await response.json().catch(() => null);
+        if (!response.ok) {
+            if (response.status === 404 || response.status === 405) {
+                throw new Error("This proxy deployment does not support /embeddings yet. Redeploy the updated Cloudflare Worker to enable Embeddings.");
+            }
+            throw new Error(data?.error || `Embeddings returned HTTP ${response.status}.`);
+        }
+
+        const resultEl = $("#aiEmbeddingsResult");
+        if (resultEl) {
+            const preview = Array.isArray(data?.preview) ? data.preview : [];
+            resultEl.hidden = false;
+            resultEl.innerHTML = `
+                <div>
+                    <strong>${escapeHTML(data?.modelName || selectedMeta.name)}</strong>
+                    · Dimensions: <strong>${escapeHTML(String(data?.dimensions || 0))}</strong>
+                </div>
+                <pre>${escapeHTML(JSON.stringify(preview, null, 2))}</pre>
+            `;
+        }
+
+        aiLastFallbackNotice = data?.fallbackUsed ? (data?.notice || "") : "";
+        renderAiHelpDesk();
+    } catch (error) {
+        setAiError(error?.message || "Could not generate embeddings.");
+    } finally {
+        aiRequestInFlight = false;
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = "Generate Vector";
+        }
+    }
+}
+
 function setupAiHelpDesk() {
     const form = $("#aiChatForm");
     const input = $("#aiPromptInput");
@@ -1938,6 +2553,11 @@ function setupAiHelpDesk() {
     const modelSearch = $("#aiModelSearch");
     const modelList = $("#aiModelList");
     const modelPicker = $("#aiModelPicker");
+    const categoryBar = $("#aiCategoryFilters");
+    const visionFileInput = $("#aiVisionFileInput");
+    const visionClearBtn = $("#aiVisionClearBtn");
+    const imageForm = $("#aiImageForm");
+    const embeddingsForm = $("#aiEmbeddingsForm");
 
     if (form && input) {
         form.addEventListener("submit", event => {
@@ -1951,6 +2571,56 @@ function setupAiHelpDesk() {
                 sendAiPrompt(input.value);
             }
         });
+    }
+
+    if (imageForm) {
+        imageForm.addEventListener("submit", event => {
+            event.preventDefault();
+            const imageInput = $("#aiImagePromptInput");
+            sendImagePrompt(imageInput?.value || "");
+        });
+    }
+
+    if (embeddingsForm) {
+        embeddingsForm.addEventListener("submit", event => {
+            event.preventDefault();
+            const embInput = $("#aiEmbeddingsInput");
+            sendEmbeddingInput(embInput?.value || "");
+        });
+    }
+
+    if (categoryBar) {
+        categoryBar.addEventListener("click", event => {
+            const pill = event.target.closest("[data-ai-category]");
+            if (!pill) return;
+            selectAiCategory(pill.dataset.aiCategory);
+        });
+    }
+
+    if (visionFileInput) {
+        visionFileInput.addEventListener("change", () => {
+            const file = visionFileInput.files?.[0];
+            if (!file) return;
+            if (file.size > 350 * 1024) {
+                setAiError("Please choose an image smaller than 350 KB.");
+                visionFileInput.value = "";
+                return;
+            }
+            const reader = new FileReader();
+            reader.onload = () => {
+                if (typeof reader.result === "string") {
+                    aiAttachedImageDataUrl = reader.result;
+                    aiAttachedImageName = file.name;
+                    setAiError("");
+                    renderVisionBar();
+                }
+            };
+            reader.readAsDataURL(file);
+        });
+    }
+
+    if (visionClearBtn) {
+        visionClearBtn.addEventListener("click", clearVisionAttachment);
     }
 
     $$("[data-ai-preset]").forEach(chip => {
@@ -2193,8 +2863,26 @@ function setupActions() {
                 deleteStudyGoal(id);
                 break;
 
+            case "add-note":
+                openNoteDialog(null);
+                break;
+
+            case "edit-note": {
+                const targetNote = appData.notes.find(n => n.id === id);
+                if (targetNote) openNoteDialog(targetNote);
+                break;
+            }
+
+            case "delete-note":
+                deleteNote(id);
+                break;
+
             case "configure-ai":
                 configureAiHelpDesk();
+                break;
+
+            case "auto-select-model":
+                autoSelectModelForCategory();
                 break;
 
             case "refresh-models":
@@ -2203,6 +2891,20 @@ function setupActions() {
 
             case "clear-ai-chat":
                 clearAiChat();
+                break;
+
+            case "export-backup":
+                exportAppBackup();
+                break;
+
+            case "import-backup": {
+                const fileInput = $("#backupFileInput");
+                if (fileInput) fileInput.click();
+                break;
+            }
+
+            case "clear-all-data":
+                confirmClearAllData();
                 break;
 
             case "open-helpdesk": {
@@ -2227,19 +2929,51 @@ function setupActions() {
     if (themeButton) {
         themeButton.addEventListener("click", toggleTheme);
     }
+
+    const notesSearch = $("#notesSearchInput");
+    if (notesSearch) {
+        notesSearch.addEventListener("input", renderNotes);
+    }
+
+    const backupFileInput = $("#backupFileInput");
+    if (backupFileInput) {
+        backupFileInput.addEventListener("change", () => {
+            const file = backupFileInput.files?.[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+                if (typeof reader.result === "string") {
+                    importAppBackupText(reader.result);
+                }
+            };
+            reader.readAsText(file);
+            backupFileInput.value = "";
+        });
+    }
 }
 
 /* ========================================
    START APPLICATION
 ======================================== */
 
-function initializeApp() {
+async function initializeApp() {
     updateDate();
     applyTheme();
     setupSidebar();
     setupNavigation();
     setupActions();
     setupAiHelpDesk();
+
+    if (window.CampusStorage) {
+        window.CampusStorage.onStatusChange(updateStorageStatusPill);
+        try {
+            appData = await window.CampusStorage.initAndLoad();
+            applyTheme();
+        } catch (error) {
+            console.error("Failed to initialize storage:", error);
+        }
+    }
+
     renderDashboard();
     fetchAvailableModels({ force: false, quiet: true });
 

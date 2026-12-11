@@ -1,22 +1,48 @@
 const DEFAULT_CHAT_ENDPOINT = "https://api.unorouter.com/v1/chat/completions";
 const DEFAULT_MODELS_ENDPOINT = "https://api.unorouter.com/v1/models";
+const DEFAULT_IMAGES_ENDPOINT = "https://api.unorouter.com/v1/images/generations";
+const DEFAULT_EMBEDDINGS_ENDPOINT = "https://api.unorouter.com/v1/embeddings";
 const DEFAULT_MODEL = "gemini-2.5-flash:free";
 
 const MAX_MESSAGES = 20;
 const MAX_MESSAGE_LENGTH = 4000;
 const MAX_CONTEXT_LENGTH = 2000;
-const MAX_BODY_BYTES = 32768;
+const MAX_TEXT_BODY_BYTES = 32768;
+const MAX_VISION_BODY_BYTES = 524288;
 const MAX_FALLBACK_ATTEMPTS = 3;
 const ATTEMPT_TIMEOUT_MS = 18000;
 const CATALOGUE_TIMEOUT_MS = 10000;
 const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
 const REFRESH_COOLDOWN_MS = 15 * 1000;
 
-const DEFAULT_CHAT_LIMIT = 12;
+const DEFAULT_CHAT_LIMIT = 15;
 const DEFAULT_MODELS_LIMIT = 30;
 const DEFAULT_WINDOW_SEC = 60;
 
-const INCOMPATIBLE_MODEL_PATTERN = /(image|imagen|dall-e|flux|stable-diffusion|sdxl|midjourney|recraft|ideogram|embed|embedding|bge-|e5-|rerank|whisper|tts|stt|speech|audio|voice|music|suno|udio|video|sora|veo|kling|runway|moderation|omni-moderation|realtime|transcribe)/i;
+export const MODEL_CATEGORIES = [
+    { id: "general", label: "General Chat", endpointType: "chat" },
+    { id: "coding", label: "Coding", endpointType: "chat" },
+    { id: "reasoning", label: "Reasoning", endpointType: "chat" },
+    { id: "vision", label: "Vision & Multimodal", endpointType: "chat" },
+    { id: "image", label: "Image Generation", endpointType: "images" },
+    { id: "translation", label: "Translation", endpointType: "chat" },
+    { id: "embeddings", label: "Embeddings", endpointType: "embeddings" },
+    { id: "specialized", label: "Specialized Models", endpointType: "chat" }
+];
+
+const CATEGORY_MAP = new Map(MODEL_CATEGORIES.map(c => [c.id, c]));
+
+const NSFW_MODEL_PATTERN = /(nsfw|uncensored|erotic|erotica|lewd|hentai|porn|xxx|18\+|adult-only|explicit|nudity|fetish|pony|ntr-mix|stheno|fustercluck)/i;
+const UNSUPPORTED_AUDIO_VIDEO_PATTERN = /(whisper|tts|stt|speech|audio|voice|music|suno|udio|video|sora|veo|kling|runway|realtime|transcribe)/i;
+const EMBEDDING_PATTERN = /(^voyage-|^text-embedding|^bge-|^e5-|^gte-|embed|embedding|rerank)/i;
+const IMAGE_GEN_PATTERN = /(dall-e|imagen|flux|stable-diffusion|sdxl|midjourney|recraft|ideogram|image-gen|txt2img|kolors|hidream|agnes-image|absolutereality|albedobase-xl|anything-v5|deliberate|dreamshaper|flat-2d-animerge|icbinp|juggernaut-xl|nova-anime-xl|quiet-goodnight-xl|rev-animated)/i;
+const TRANSLATION_PATTERN = /(translate|translation)/i;
+const CODING_PATTERN = /(coder|codestral|swe-|tagflow-code|devstral|starcoder|codellama)/i;
+const VISION_EXPLICIT_PATTERN = /(-vl\b|vl-|4\.6v|minicpm|vision|multimodal)/i;
+const MULTIMODAL_CHAT_FAMILY_PATTERN = /^(gemini-(2\.5|3(\.\d+)?)-flash|gpt-(4o|4\.1|5|6))/i;
+const REASONING_PATTERN = /(reasoning|calibration|\bqwq\b|\bo[134]\b|thinking|deepseek-v4|intern-s1-pro|intern-s2-preview-397b|nemotron-3-ultra|mercury-decide)/i;
+const SPECIALIZED_PATTERN = /(safeguard|dots-3-note|jais|typhoon|plamo|sea-lion|allam|homura|nailong|darksoul|luminous|meromero|moonlight|nevoria|violet-lotus|chimerax|robotics|moderation)/i;
+
 const OFFLINE_STATUSES = new Set([
     "offline",
     "unavailable",
@@ -27,6 +53,7 @@ const OFFLINE_STATUSES = new Set([
     "down",
     "inactive"
 ]);
+
 const ACCOUNT_QUOTA_PATTERN = /(insufficient_quota|quota|billing|balance|credit|exhausted|account|user.*limit|daily limit|token limit|payment)/i;
 const PROVIDER_CAPACITY_PATTERN = /(provider.*busy|upstream.*capacity|overloaded|no available channel|model.*capacity|temporarily unavailable|capacity|try another model|server is busy)/i;
 
@@ -40,7 +67,8 @@ const rateLimitStore = new Map();
 let catalogueCache = {
     keyFingerprint: "",
     fetchedAt: 0,
-    models: []
+    models: [],
+    excludedCount: 0
 };
 
 function simpleFingerprint(value) {
@@ -144,7 +172,7 @@ async function enforceRateLimit(request, env, bucket) {
                 return { allowed: false, retryAfter: windowSec };
             }
         } catch {
-            // Fall through to in-memory limiter if binding call fails unexpectedly.
+            // Fall through to in-memory limiter if binding call fails.
         }
     }
 
@@ -166,7 +194,7 @@ function formatModelDisplayName(modelId) {
             if (/^(it|ai|vl|pro|plus|mini|nano|flash|lite|coder)$/i.test(part)) {
                 return part.length <= 2 ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1).toLowerCase();
             }
-            if (/^(gpt|glm|llm|qwen|r1|v3|v4)$/i.test(part)) return part.toUpperCase();
+            if (/^(gpt|glm|llm|qwen|r1|v3|v4|oss)$/i.test(part)) return part.toUpperCase();
             return part[0].toUpperCase() + part.slice(1);
         })
         .join(" ");
@@ -178,84 +206,169 @@ function isPositivePrice(value) {
     return Number.isFinite(numeric) && numeric > 0;
 }
 
-export function isCompatibleFreeChatModel(entry) {
-    if (!entry || typeof entry !== "object") return false;
-    const id = typeof entry.id === "string" ? entry.id.trim() : "";
-    if (!/^[a-zA-Z0-9._:/-]{3,120}$/.test(id)) return false;
+function describeCategory(categoryId) {
+    switch (categoryId) {
+        case "coding":
+            return "Optimized for programming, debugging, and code explanations.";
+        case "reasoning":
+            return "Suited for step-by-step math, logic, and multi-step problem solving.";
+        case "vision":
+            return "Supports image + text prompts for diagrams, screenshots, and study notes.";
+        case "image":
+            return "Generates images from text prompts via the image generation endpoint.";
+        case "translation":
+            return "Focused on multilingual translation and language study tasks.";
+        case "embeddings":
+            return "Produces numeric text vectors for semantic search and similarity (non-chat).";
+        case "specialized":
+            return "Domain, regional-language, document, or safety-specialized model.";
+        default:
+            return "General-purpose free academic chat model.";
+    }
+}
 
-    // Strictly allow only free-tier models in the free Model Hub.
-    if (!id.toLowerCase().endsWith(":free")) return false;
+export function classifyModel(entry, defaultModel = DEFAULT_MODEL) {
+    if (!entry || typeof entry !== "object") return null;
+    const id = typeof entry.id === "string" ? entry.id.trim() : "";
+    if (!/^[a-zA-Z0-9._:/-]{3,120}$/.test(id)) return null;
+
+    // Enforce free-only models.
+    if (!id.toLowerCase().endsWith(":free")) return null;
     if (entry.pricing && typeof entry.pricing === "object") {
         if (isPositivePrice(entry.pricing.prompt) || isPositivePrice(entry.pricing.completion)) {
-            return false;
+            return null;
         }
     }
 
-    // Check online / active status flags.
+    // Check online/active availability.
     if (
         entry.active === false ||
         entry.available === false ||
         entry.enabled === false ||
         entry.online === false
     ) {
-        return false;
+        return null;
     }
 
     const status = typeof entry.status === "string" ? entry.status.trim().toLowerCase() : "";
-    if (status && OFFLINE_STATUSES.has(status)) {
-        return false;
-    }
+    if (status && OFFLINE_STATUSES.has(status)) return null;
 
-    // Exclude non-chat / non-text models by ID, name, task, type, or modalities.
-    const labelText = `${id} ${String(entry.name || "")}`;
-    if (INCOMPATIBLE_MODEL_PATTERN.test(labelText)) return false;
+    const rawDesc = typeof entry.description === "string" ? entry.description.trim() : "";
+    const labelText = `${id} ${String(entry.name || "")} ${rawDesc}`;
+
+    // Exclude NSFW and unsupported audio/video/realtime modalities.
+    if (NSFW_MODEL_PATTERN.test(labelText)) return null;
+    if (UNSUPPORTED_AUDIO_VIDEO_PATTERN.test(labelText)) return null;
 
     const kind = `${String(entry.type || "")} ${String(entry.task || "")}`.toLowerCase();
-    if (/(image|embed|audio|speech|tts|stt|video|music|moderation|rerank)/.test(kind)) {
-        return false;
+    if (/(audio|speech|tts|stt|video|music|realtime)/.test(kind)) return null;
+
+    const inputModalities = Array.isArray(entry.architecture?.input_modalities)
+        ? entry.architecture.input_modalities.map(m => String(m).toLowerCase())
+        : [];
+    const outputModalities = Array.isArray(entry.architecture?.output_modalities)
+        ? entry.architecture.output_modalities.map(m => String(m).toLowerCase())
+        : [];
+    const endpointTypes = Array.isArray(entry.supported_endpoint_types || entry.endpoints)
+        ? (entry.supported_endpoint_types || entry.endpoints).map(t => String(t).toLowerCase())
+        : [];
+
+    const hasApiMetadata =
+        inputModalities.length > 0 ||
+        outputModalities.length > 0 ||
+        endpointTypes.length > 0 ||
+        Boolean(kind.trim());
+
+    let category = "general";
+    let endpointType = "chat";
+    const capabilities = [];
+
+    const isEmbeddingByMeta =
+        kind.includes("embed") ||
+        kind.includes("rerank") ||
+        (endpointTypes.length > 0 && endpointTypes.every(t => t.includes("embed")));
+    const isImageGenByMeta =
+        kind.includes("image") ||
+        (outputModalities.length > 0 && outputModalities.includes("image") && !outputModalities.includes("text")) ||
+        (endpointTypes.length > 0 && endpointTypes.every(t => t.includes("image")));
+    const hasVisionByMeta = inputModalities.includes("image");
+
+    if (isEmbeddingByMeta || EMBEDDING_PATTERN.test(id)) {
+        category = "embeddings";
+        endpointType = "embeddings";
+        capabilities.push("embeddings");
+    } else if ((isImageGenByMeta || IMAGE_GEN_PATTERN.test(id)) && !VISION_EXPLICIT_PATTERN.test(id)) {
+        category = "image";
+        endpointType = "images";
+        capabilities.push("imageGen");
+    } else if (TRANSLATION_PATTERN.test(id) || kind.includes("translat")) {
+        category = "translation";
+        capabilities.push("chat", "translation");
+    } else if (CODING_PATTERN.test(id) || kind.includes("code")) {
+        category = "coding";
+        capabilities.push("chat", "coding");
+    } else if (hasVisionByMeta || VISION_EXPLICIT_PATTERN.test(id)) {
+        category = "vision";
+        capabilities.push("chat", "vision");
+    } else if (REASONING_PATTERN.test(id) || kind.includes("reason")) {
+        category = "reasoning";
+        capabilities.push("chat", "reasoning");
+    } else if (SPECIALIZED_PATTERN.test(id) || kind.includes("moderation")) {
+        category = "specialized";
+        capabilities.push("chat", "specialized");
+    } else {
+        category = "general";
+        capabilities.push("chat");
+        if (MULTIMODAL_CHAT_FAMILY_PATTERN.test(id)) {
+            capabilities.push("vision");
+        }
     }
 
-    const outputModalities = entry.architecture?.output_modalities;
-    if (Array.isArray(outputModalities) && outputModalities.length > 0) {
-        const lower = outputModalities.map(m => String(m).toLowerCase());
-        if (!lower.includes("text")) return false;
-    }
+    const candidateName = typeof entry.name === "string" ? entry.name.trim() : "";
+    const useRawName = candidateName && candidateName !== id && !candidateName.endsWith(":free");
+    const displayName = useRawName
+        ? candidateName.replace(/\s*\(free\)\s*$/i, "")
+        : formatModelDisplayName(id);
 
-    const endpointTypes = entry.supported_endpoint_types || entry.endpoints;
-    if (Array.isArray(endpointTypes) && endpointTypes.length > 0) {
-        const lower = endpointTypes.map(t => String(t).toLowerCase());
-        const supportsChat = lower.some(
-            t => t.includes("openai") || t.includes("chat") || t.includes("messages") || t === "completions"
-        );
-        if (!supportsChat) return false;
-    }
+    const categoryMeta = CATEGORY_MAP.get(category) || CATEGORY_MAP.get("general");
+    const description = rawDesc
+        ? rawDesc.slice(0, 180)
+        : describeCategory(category);
 
-    return true;
+    return {
+        id,
+        name: displayName,
+        category,
+        categoryLabel: categoryMeta.label,
+        capabilities,
+        endpointType,
+        description,
+        verifiedVia: hasApiMetadata ? "api-metadata" : "live-id-catalog",
+        available: true,
+        status: "online",
+        isDefault: id === defaultModel
+    };
+}
+
+export function isCompatibleFreeChatModel(entry) {
+    const classified = classifyModel(entry);
+    return Boolean(classified && classified.endpointType === "chat");
 }
 
 function buildPublicCatalogue(rawList, defaultModel) {
     const seen = new Set();
     const models = [];
+    let excludedCount = 0;
 
     for (const entry of rawList) {
-        if (!isCompatibleFreeChatModel(entry)) continue;
-        const id = entry.id.trim();
-        if (seen.has(id)) continue;
-        seen.add(id);
-
-        const candidateName = typeof entry.name === "string" ? entry.name.trim() : "";
-        const useRawName = candidateName && candidateName !== id && !candidateName.endsWith(":free");
-        const rawName = useRawName
-            ? candidateName.replace(/\s*\(free\)\s*$/i, "")
-            : formatModelDisplayName(id);
-
-        models.push({
-            id,
-            name: rawName,
-            available: true,
-            status: "online",
-            isDefault: id === defaultModel
-        });
+        const classified = classifyModel(entry, defaultModel);
+        if (!classified) {
+            excludedCount++;
+            continue;
+        }
+        if (seen.has(classified.id)) continue;
+        seen.add(classified.id);
+        models.push(classified);
     }
 
     models.sort((a, b) => {
@@ -263,7 +376,7 @@ function buildPublicCatalogue(rawList, defaultModel) {
         return a.name.localeCompare(b.name);
     });
 
-    return models;
+    return { models, excludedCount };
 }
 
 async function fetchModelCatalogue(apiKey, env, forceRefresh = false) {
@@ -285,6 +398,7 @@ async function fetchModelCatalogue(apiKey, env, forceRefresh = false) {
     if ((cacheValid && !forceRefresh) || (forceRefresh && withinRefreshCooldown)) {
         return {
             models: catalogueCache.models,
+            excludedCount: catalogueCache.excludedCount,
             cached: true,
             stale: false,
             fetchedAt: catalogueCache.fetchedAt
@@ -319,16 +433,18 @@ async function fetchModelCatalogue(apiKey, env, forceRefresh = false) {
         }
 
         const rawList = Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [];
-        const models = buildPublicCatalogue(rawList, defaultModel);
+        const { models, excludedCount } = buildPublicCatalogue(rawList, defaultModel);
 
         catalogueCache = {
             keyFingerprint,
             fetchedAt: now,
-            models
+            models,
+            excludedCount
         };
 
         return {
             models,
+            excludedCount,
             cached: false,
             stale: false,
             fetchedAt: now
@@ -337,6 +453,7 @@ async function fetchModelCatalogue(apiKey, env, forceRefresh = false) {
         if (catalogueCache.keyFingerprint === keyFingerprint && catalogueCache.models.length > 0) {
             return {
                 models: catalogueCache.models,
+                excludedCount: catalogueCache.excludedCount,
                 cached: true,
                 stale: true,
                 fetchedAt: catalogueCache.fetchedAt
@@ -359,6 +476,7 @@ function sanitizeMessages(rawMessages) {
 
     const trimmed = rawMessages.slice(-MAX_MESSAGES);
     const sanitized = [];
+    let hasVision = false;
 
     for (const entry of trimmed) {
         if (!entry || typeof entry !== "object") {
@@ -368,6 +486,38 @@ function sanitizeMessages(rawMessages) {
         if (!role) {
             return { error: "Invalid message role." };
         }
+
+        if (Array.isArray(entry.content)) {
+            if (role !== "user") {
+                return { error: "Only user messages may contain multimodal parts." };
+            }
+            const cleanParts = [];
+            for (const part of entry.content.slice(0, 4)) {
+                if (!part || typeof part !== "object") continue;
+                if (part.type === "text") {
+                    const txt = String(part.text ?? "").trim();
+                    if (txt.length > MAX_MESSAGE_LENGTH) {
+                        return { error: `Message exceeds ${MAX_MESSAGE_LENGTH} character limit.` };
+                    }
+                    if (txt) cleanParts.push({ type: "text", text: txt });
+                } else if (part.type === "image_url" && part.image_url?.url) {
+                    const imgUrl = String(part.image_url.url).trim();
+                    const isValidDataImage = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(imgUrl);
+                    const isHttpsImage = /^https:\/\/[^\s]+$/i.test(imgUrl);
+                    if (!isValidDataImage && !isHttpsImage) {
+                        return { error: "Invalid image attachment format." };
+                    }
+                    hasVision = true;
+                    cleanParts.push({ type: "image_url", image_url: { url: imgUrl } });
+                }
+            }
+            if (cleanParts.length === 0) {
+                return { error: "Message content cannot be empty." };
+            }
+            sanitized.push({ role, content: cleanParts });
+            continue;
+        }
+
         const content = String(entry.content ?? "").trim();
         if (!content) {
             return { error: "Message content cannot be empty." };
@@ -382,7 +532,7 @@ function sanitizeMessages(rawMessages) {
         return { error: "Last message must be from the user." };
     }
 
-    return { messages: sanitized };
+    return { messages: sanitized, hasVision };
 }
 
 function classifyUpstreamFailure(status, data, err) {
@@ -419,7 +569,7 @@ function classifyUpstreamFailure(status, data, err) {
         return {
             retryable: false,
             status: 400,
-            error: "The AI request was rejected as invalid. Try shortening your prompt or clearing the chat."
+            error: "The AI request was rejected as invalid. Try shortening your prompt or choosing a compatible model."
         };
     }
 
@@ -460,24 +610,19 @@ function classifyUpstreamFailure(status, data, err) {
     };
 }
 
-async function requestCompletion(chatEndpoint, apiKey, model, systemMessage, messages) {
+async function postUpstreamJson(endpoint, apiKey, payload) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), ATTEMPT_TIMEOUT_MS);
 
     try {
-        const response = await fetch(chatEndpoint, {
+        const response = await fetch(endpoint, {
             method: "POST",
             signal: controller.signal,
             headers: {
                 "Authorization": `Bearer ${apiKey}`,
                 "Content-Type": "application/json"
             },
-            body: JSON.stringify({
-                model,
-                messages: [{ role: "system", content: systemMessage }, ...messages],
-                temperature: 0.6,
-                max_tokens: 1024
-            })
+            body: JSON.stringify(payload)
         });
 
         const rawText = await response.text();
@@ -492,21 +637,7 @@ async function requestCompletion(chatEndpoint, apiKey, model, systemMessage, mes
             return { ok: false, ...classifyUpstreamFailure(response.status, data, null) };
         }
 
-        const reply = data?.choices?.[0]?.message?.content;
-        if (typeof reply !== "string" || !reply.trim()) {
-            return {
-                ok: false,
-                retryable: true,
-                status: 502,
-                error: "AI model returned an empty response."
-            };
-        }
-
-        return {
-            ok: true,
-            reply: reply.trim(),
-            model: typeof data?.model === "string" && data.model.trim() ? data.model.trim() : model
-        };
+        return { ok: true, data };
     } catch (err) {
         return { ok: false, ...classifyUpstreamFailure(0, null, err) };
     } finally {
@@ -514,22 +645,88 @@ async function requestCompletion(chatEndpoint, apiKey, model, systemMessage, mes
     }
 }
 
+async function requestCompletion(chatEndpoint, apiKey, model, systemMessage, messages) {
+    const res = await postUpstreamJson(chatEndpoint, apiKey, {
+        model,
+        messages: [{ role: "system", content: systemMessage }, ...messages],
+        temperature: 0.6,
+        max_tokens: 1024
+    });
+
+    if (!res.ok) return res;
+
+    const reply = res.data?.choices?.[0]?.message?.content;
+    if (typeof reply !== "string" || !reply.trim()) {
+        return {
+            ok: false,
+            retryable: true,
+            status: 502,
+            error: "AI model returned an empty response."
+        };
+    }
+
+    return {
+        ok: true,
+        reply: reply.trim(),
+        model: typeof res.data?.model === "string" && res.data.model.trim() ? res.data.model.trim() : model
+    };
+}
+
+function selectFallbackCandidates(requestedEntry, catalogueModels, autoFallback, requireVision) {
+    const candidates = [requestedEntry.id];
+    if (!autoFallback || catalogueModels.length === 0) return candidates;
+
+    const sameCategory = catalogueModels.filter(item =>
+        item.id !== requestedEntry.id &&
+        item.endpointType === requestedEntry.endpointType &&
+        item.category === requestedEntry.category &&
+        (!requireVision || item.capabilities.includes("vision"))
+    );
+
+    const crossCategoryCompatible = catalogueModels.filter(item =>
+        item.id !== requestedEntry.id &&
+        item.endpointType === requestedEntry.endpointType &&
+        item.category !== requestedEntry.category &&
+        (!requireVision || item.capabilities.includes("vision"))
+    );
+
+    for (const item of [...sameCategory, ...crossCategoryCompatible]) {
+        if (candidates.length >= MAX_FALLBACK_ATTEMPTS) break;
+        candidates.push(item.id);
+    }
+
+    return candidates;
+}
+
 export function resetInternalStateForTests() {
     rateLimitStore.clear();
-    catalogueCache = { keyFingerprint: "", fetchedAt: 0, models: [] };
+    catalogueCache = { keyFingerprint: "", fetchedAt: 0, models: [], excludedCount: 0 };
 }
 
 export async function handleUnoRouterRequest(request, env = {}) {
     const { headers: corsHeaders, allowed } = buildCorsHeaders(request, env);
     const url = new URL(request.url);
+    const routeParam = url.searchParams.get("route");
+
     const isModelsRoute =
         url.pathname === "/models" ||
         url.pathname.endsWith("/models") ||
-        url.searchParams.get("route") === "models";
+        routeParam === "models";
+    const isImagesRoute =
+        url.pathname === "/images" ||
+        url.pathname.endsWith("/images") ||
+        routeParam === "images";
+    const isEmbeddingsRoute =
+        url.pathname === "/embeddings" ||
+        url.pathname.endsWith("/embeddings") ||
+        routeParam === "embeddings";
     const isChatRoute =
-        url.pathname === "/" ||
-        url.pathname === "/chat" ||
-        url.pathname.endsWith("/chat");
+        !isImagesRoute &&
+        !isEmbeddingsRoute &&
+        (url.pathname === "/" ||
+            url.pathname === "/chat" ||
+            url.pathname.endsWith("/chat") ||
+            routeParam === "chat");
 
     if (request.method === "OPTIONS") {
         if (!allowed) {
@@ -567,16 +764,25 @@ export async function handleUnoRouterRequest(request, env = {}) {
 
         if (catalogue.error && catalogue.models.length === 0) {
             return jsonResponse(
-                { error: catalogue.error, models: [] },
+                { error: catalogue.error, models: [], categories: MODEL_CATEGORIES },
                 catalogue.status || 503,
                 corsHeaders
             );
         }
 
         const defaultModel = String(env.UNOROUTER_DEFAULT_MODEL || DEFAULT_MODEL).trim() || DEFAULT_MODEL;
+        const categoryCounts = {};
+        for (const cat of MODEL_CATEGORIES) {
+            categoryCounts[cat.id] = catalogue.models.filter(m =>
+                m.category === cat.id || (cat.id === "vision" && m.capabilities.includes("vision"))
+            ).length;
+        }
+
         return jsonResponse(
             {
                 models: catalogue.models,
+                categories: MODEL_CATEGORIES.map(cat => ({ ...cat, count: categoryCounts[cat.id] || 0 })),
+                excludedCount: catalogue.excludedCount || 0,
                 defaultModel,
                 cached: Boolean(catalogue.cached),
                 stale: Boolean(catalogue.stale),
@@ -587,7 +793,7 @@ export async function handleUnoRouterRequest(request, env = {}) {
         );
     }
 
-    if (request.method !== "POST" || !isChatRoute) {
+    if (request.method !== "POST" || (!isChatRoute && !isImagesRoute && !isEmbeddingsRoute)) {
         return jsonResponse({ error: "Not found or unsupported method." }, request.method === "GET" ? 404 : 405, corsHeaders);
     }
 
@@ -595,7 +801,7 @@ export async function handleUnoRouterRequest(request, env = {}) {
     if (!limitResult.allowed) {
         return jsonResponse(
             {
-                error: "Rate limit exceeded. Please wait a moment before sending another message.",
+                error: "Rate limit exceeded. Please wait a moment before sending another request.",
                 retryAfter: limitResult.retryAfter
             },
             429,
@@ -605,7 +811,7 @@ export async function handleUnoRouterRequest(request, env = {}) {
     }
 
     const contentLength = Number(request.headers.get("Content-Length") || 0);
-    if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
+    if (Number.isFinite(contentLength) && contentLength > MAX_VISION_BODY_BYTES) {
         return jsonResponse({ error: "Request payload too large." }, 413, corsHeaders);
     }
 
@@ -616,7 +822,7 @@ export async function handleUnoRouterRequest(request, env = {}) {
         return jsonResponse({ error: "Unable to read request body." }, 400, corsHeaders);
     }
 
-    if (rawBodyText.length > MAX_BODY_BYTES) {
+    if (rawBodyText.length > MAX_VISION_BODY_BYTES) {
         return jsonResponse({ error: "Request payload too large." }, 413, corsHeaders);
     }
 
@@ -627,23 +833,18 @@ export async function handleUnoRouterRequest(request, env = {}) {
         return jsonResponse({ error: "Invalid JSON request body." }, 400, corsHeaders);
     }
 
-    const { messages, error } = sanitizeMessages(body?.messages);
-    if (error) {
-        return jsonResponse({ error }, 400, corsHeaders);
-    }
-
     const defaultModel = String(env.UNOROUTER_DEFAULT_MODEL || DEFAULT_MODEL).trim() || DEFAULT_MODEL;
-    const requestedModel = typeof body?.model === "string" && body.model.trim()
+    const requestedModelId = typeof body?.model === "string" && body.model.trim()
         ? body.model.trim()
-        : defaultModel;
+        : (isChatRoute ? defaultModel : "");
 
-    if (!/^[a-zA-Z0-9._:/-]{3,120}$/.test(requestedModel)) {
-        return jsonResponse({ error: "Invalid model identifier." }, 400, corsHeaders);
+    if (!requestedModelId || !/^[a-zA-Z0-9._:/-]{3,120}$/.test(requestedModelId)) {
+        return jsonResponse({ error: "Invalid or missing model identifier." }, 400, corsHeaders);
     }
 
-    if (!requestedModel.toLowerCase().endsWith(":free")) {
+    if (!requestedModelId.toLowerCase().endsWith(":free")) {
         return jsonResponse(
-            { error: "Only free-tier chat models are permitted in this AI Model Hub." },
+            { error: "Only free-tier models are permitted in this AI Model Hub." },
             400,
             corsHeaders
         );
@@ -651,35 +852,227 @@ export async function handleUnoRouterRequest(request, env = {}) {
 
     const catalogue = await fetchModelCatalogue(apiKey, env, false);
     const catalogueModels = catalogue.models || [];
+    const autoFallback = body?.autoFallback !== false;
+    let requestedEntry = null;
+    let substitutedDefault = false;
 
     if (catalogueModels.length > 0) {
-        const isListed = catalogueModels.some(item => item.id === requestedModel);
-        if (!isListed) {
-            return jsonResponse(
-                { error: "Selected model is not available in the current free chat catalogue." },
-                400,
-                corsHeaders
-            );
+        requestedEntry = catalogueModels.find(item => item.id === requestedModelId) || null;
+        if (!requestedEntry) {
+            if (isChatRoute && requestedModelId === defaultModel && autoFallback) {
+                requestedEntry =
+                    catalogueModels.find(item => item.endpointType === "chat" && item.category === "general") ||
+                    catalogueModels.find(item => item.endpointType === "chat") ||
+                    null;
+                substitutedDefault = Boolean(requestedEntry);
+            }
+            if (!requestedEntry) {
+                return jsonResponse(
+                    { error: "Selected model is not available in the verified free catalogue." },
+                    400,
+                    corsHeaders
+                );
+            }
         }
-    } else if (requestedModel !== defaultModel) {
+    } else if (isChatRoute && requestedModelId === defaultModel) {
+        requestedEntry = {
+            id: defaultModel,
+            name: formatModelDisplayName(defaultModel),
+            category: "general",
+            capabilities: ["chat", "vision"],
+            endpointType: "chat"
+        };
+    } else {
         return jsonResponse(
-            { error: "Model catalogue is temporarily unavailable. Only the default model can be used right now." },
+            { error: "Model catalogue is temporarily unavailable. Only the default chat model can be used right now." },
             503,
             corsHeaders
         );
     }
 
-    const autoFallback = body?.autoFallback !== false;
-    const candidateModels = [requestedModel];
+    // -----------------------------------------
+    // ROUTE: IMAGE GENERATION (POST /images)
+    // -----------------------------------------
+    if (isImagesRoute) {
+        if (rawBodyText.length > MAX_TEXT_BODY_BYTES) {
+            return jsonResponse({ error: "Image prompt payload too large." }, 413, corsHeaders);
+        }
+        if (requestedEntry.endpointType !== "images") {
+            return jsonResponse(
+                { error: "Selected model does not support image generation." },
+                400,
+                corsHeaders
+            );
+        }
+        const prompt = String(body?.prompt ?? "").trim();
+        if (!prompt || prompt.length > 1000) {
+            return jsonResponse({ error: "Provide an image prompt between 1 and 1000 characters." }, 400, corsHeaders);
+        }
 
-    if (autoFallback && catalogueModels.length > 0) {
-        for (const item of catalogueModels) {
-            if (candidateModels.length >= MAX_FALLBACK_ATTEMPTS) break;
-            if (item.id !== requestedModel) {
-                candidateModels.push(item.id);
+        const candidateModels = selectFallbackCandidates(requestedEntry, catalogueModels, autoFallback, false);
+        const imagesEndpoint = String(env.UNOROUTER_IMAGES_URL || DEFAULT_IMAGES_ENDPOINT);
+        let lastFailure = null;
+
+        for (let i = 0; i < candidateModels.length; i++) {
+            const attemptModel = candidateModels[i];
+            const res = await postUpstreamJson(imagesEndpoint, apiKey, {
+                model: attemptModel,
+                prompt,
+                n: 1,
+                size: "1024x1024"
+            });
+
+            if (res.ok) {
+                const images = Array.isArray(res.data?.data)
+                    ? res.data.data
+                        .map(item => item?.url || (item?.b64_json ? `data:image/png;base64,${item.b64_json}` : ""))
+                        .filter(Boolean)
+                    : [];
+                if (images.length > 0) {
+                    const fallbackUsed = attemptModel !== requestedModelId;
+                    const usedEntry = catalogueModels.find(m => m.id === attemptModel);
+                    const usedLabel = usedEntry?.name || formatModelDisplayName(attemptModel);
+                    return jsonResponse(
+                        {
+                            images,
+                            requestedModel: requestedModelId,
+                            model: attemptModel,
+                            modelName: usedLabel,
+                            fallbackUsed,
+                            attempts: i + 1,
+                            notice: fallbackUsed
+                                ? `Primary image model was busy; generated using ${usedLabel}.`
+                                : ""
+                        },
+                        200,
+                        corsHeaders
+                    );
+                }
+                lastFailure = { retryable: true, status: 502, error: "Image model returned no image data." };
+            } else {
+                lastFailure = res;
+            }
+
+            if (!lastFailure.retryable) {
+                return jsonResponse({ error: lastFailure.error }, lastFailure.status || 400, corsHeaders);
             }
         }
+
+        return jsonResponse(
+            { error: lastFailure?.error || "Image generation models are currently unavailable." },
+            lastFailure?.status || 503,
+            corsHeaders
+        );
     }
+
+    // -----------------------------------------
+    // ROUTE: EMBEDDINGS (POST /embeddings)
+    // -----------------------------------------
+    if (isEmbeddingsRoute) {
+        if (rawBodyText.length > MAX_TEXT_BODY_BYTES) {
+            return jsonResponse({ error: "Embeddings payload too large." }, 413, corsHeaders);
+        }
+        if (requestedEntry.endpointType !== "embeddings") {
+            return jsonResponse(
+                { error: "Selected model is not an embedding model." },
+                400,
+                corsHeaders
+            );
+        }
+        const inputText = String(body?.input ?? "").trim();
+        if (!inputText || inputText.length > MAX_MESSAGE_LENGTH) {
+            return jsonResponse(
+                { error: `Provide input text between 1 and ${MAX_MESSAGE_LENGTH} characters.` },
+                400,
+                corsHeaders
+            );
+        }
+
+        const candidateModels = selectFallbackCandidates(requestedEntry, catalogueModels, autoFallback, false);
+        const embeddingsEndpoint = String(env.UNOROUTER_EMBEDDINGS_URL || DEFAULT_EMBEDDINGS_ENDPOINT);
+        let lastFailure = null;
+
+        for (let i = 0; i < candidateModels.length; i++) {
+            const attemptModel = candidateModels[i];
+            const res = await postUpstreamJson(embeddingsEndpoint, apiKey, {
+                model: attemptModel,
+                input: inputText
+            });
+
+            if (res.ok) {
+                const vector = res.data?.data?.[0]?.embedding;
+                if (Array.isArray(vector) && vector.length > 0) {
+                    const fallbackUsed = attemptModel !== requestedModelId;
+                    const usedEntry = catalogueModels.find(m => m.id === attemptModel);
+                    const usedLabel = usedEntry?.name || formatModelDisplayName(attemptModel);
+                    return jsonResponse(
+                        {
+                            dimensions: vector.length,
+                            preview: vector.slice(0, 8),
+                            vector,
+                            requestedModel: requestedModelId,
+                            model: attemptModel,
+                            modelName: usedLabel,
+                            fallbackUsed,
+                            attempts: i + 1,
+                            notice: fallbackUsed
+                                ? `Primary embedding model was busy; computed using ${usedLabel}.`
+                                : ""
+                        },
+                        200,
+                        corsHeaders
+                    );
+                }
+                lastFailure = { retryable: true, status: 502, error: "Embedding model returned no vector." };
+            } else {
+                lastFailure = res;
+            }
+
+            if (!lastFailure.retryable) {
+                return jsonResponse({ error: lastFailure.error }, lastFailure.status || 400, corsHeaders);
+            }
+        }
+
+        return jsonResponse(
+            { error: lastFailure?.error || "Embedding models are currently unavailable." },
+            lastFailure?.status || 503,
+            corsHeaders
+        );
+    }
+
+    // -----------------------------------------
+    // ROUTE: CHAT / VISION (POST / or /chat)
+    // -----------------------------------------
+    if (requestedEntry.endpointType !== "chat") {
+        return jsonResponse(
+            {
+                error: requestedEntry.endpointType === "images"
+                    ? "Image generation models cannot be used in text chat. Switch to Image Generation mode."
+                    : "Embedding models cannot be used for normal chat. Switch to Embeddings mode."
+            },
+            400,
+            corsHeaders
+        );
+    }
+
+    const { messages, hasVision, error } = sanitizeMessages(body?.messages);
+    if (error) {
+        return jsonResponse({ error }, 400, corsHeaders);
+    }
+
+    if (!hasVision && rawBodyText.length > MAX_TEXT_BODY_BYTES) {
+        return jsonResponse({ error: "Text request payload too large." }, 413, corsHeaders);
+    }
+
+    if (hasVision && !requestedEntry.capabilities.includes("vision")) {
+        return jsonResponse(
+            { error: "Text-only models cannot process images. Select a Vision & Multimodal model." },
+            400,
+            corsHeaders
+        );
+    }
+
+    const candidateModels = selectFallbackCandidates(requestedEntry, catalogueModels, autoFallback, hasVision);
 
     const contextText = typeof body?.systemContext === "string"
         ? body.systemContext.trim().slice(0, MAX_CONTEXT_LENGTH)
@@ -697,20 +1090,20 @@ export async function handleUnoRouterRequest(request, env = {}) {
         const result = await requestCompletion(chatEndpoint, apiKey, attemptModel, systemMessage, messages);
 
         if (result.ok) {
-            const fallbackUsed = attemptModel !== requestedModel;
+            const fallbackUsed = substitutedDefault || attemptModel !== requestedModelId;
             const usedEntry = catalogueModels.find(m => m.id === attemptModel);
             const usedLabel = usedEntry?.name || formatModelDisplayName(attemptModel);
 
             return jsonResponse(
                 {
                     reply: result.reply,
-                    requestedModel,
+                    requestedModel: requestedModelId,
                     model: attemptModel,
                     modelName: usedLabel,
                     fallbackUsed,
                     attempts: index + 1,
                     notice: fallbackUsed
-                        ? `Primary model was busy; answered using backup model ${usedLabel}.`
+                        ? `Primary model was unavailable or busy; answered using backup model ${usedLabel}.`
                         : ""
                 },
                 200,
@@ -725,7 +1118,7 @@ export async function handleUnoRouterRequest(request, env = {}) {
     }
 
     const friendlyMessage = candidateModels.length > 1
-        ? `Tried ${candidateModels.length} free AI models, but all are currently busy or unavailable. Please try again in a moment.`
+        ? `Tried ${candidateModels.length} compatible free AI models, but all are currently busy or unavailable. Please try again in a moment.`
         : (lastFailure?.error || "The selected AI model is currently unavailable. Try enabling Auto Fallback or trying again shortly.");
 
     return jsonResponse(

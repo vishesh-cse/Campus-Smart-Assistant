@@ -7,6 +7,7 @@
     <meta name="description" content="Campus Smart Assistant: manage attendance, classes, assignments, and academic goals.">
     <title>Campus Smart Assistant</title>
     <link rel="stylesheet" href="style.css">
+    <script src="storage.js" defer></script>
     <script src="script.js" defer></script>
 </head>
 <body>
@@ -210,11 +211,38 @@
                     </div>
                 </section>
 
+                <section class="panel notes-panel" id="notes" aria-labelledby="notesTitle">
+                    <div class="panel-heading helpdesk-heading">
+                        <div>
+                            <h2 id="notesTitle">Study notes</h2>
+                            <p>Create, search, and organize subject notes persistently in IndexedDB.</p>
+                        </div>
+                        <div class="notes-header-actions">
+                            <label class="sr-only" for="notesSearchInput">Search notes</label>
+                            <input
+                                type="search"
+                                id="notesSearchInput"
+                                class="inline-search-input"
+                                placeholder="Search notes..."
+                            >
+                            <button class="secondary-button" type="button" data-action="add-note">+ Add note</button>
+                        </div>
+                    </div>
+                    <div id="notesContent">
+                        <div class="empty-state">
+                            <div class="empty-icon">▤</div>
+                            <h3>No study notes yet</h3>
+                            <p>Save lecture takeaways, formulas, or exam summaries locally.</p>
+                            <button class="secondary-button" type="button" data-action="add-note">+ Add Note</button>
+                        </div>
+                    </div>
+                </section>
+
                 <section class="panel helpdesk-panel" id="helpdesk" aria-labelledby="helpdeskTitle">
                     <div class="panel-heading helpdesk-heading">
                         <div>
-                            <h2 id="helpdeskTitle">AI Help Desk</h2>
-                            <p>Academic Model Hub powered by UnoRouter free chat models.</p>
+                            <h2 id="helpdeskTitle">AI Model Hub &amp; Help Desk</h2>
+                            <p>Multi-category UnoRouter free models with task-aware routing and automatic fallback.</p>
                         </div>
                         <div class="helpdesk-header-actions">
                             <span class="ai-status-pill" id="aiStatusPill">
@@ -235,12 +263,24 @@
                             <strong>Proxy disconnected</strong>
                             <p>
                                 Reconnect the shared Cloudflare Worker or set a custom UnoRouter
-                                proxy URL to resume AI Help Desk responses.
+                                proxy URL to resume AI Model Hub requests.
                             </p>
                         </div>
                         <button class="primary-button" type="button" data-action="configure-ai">
                             Connect Proxy
                         </button>
+                    </div>
+
+                    <div class="ai-category-bar" id="aiCategoryFilters" role="tablist" aria-label="AI model categories">
+                        <button class="category-pill active" type="button" data-ai-category="all">All Models</button>
+                        <button class="category-pill" type="button" data-ai-category="general">General Chat</button>
+                        <button class="category-pill" type="button" data-ai-category="coding">Coding</button>
+                        <button class="category-pill" type="button" data-ai-category="reasoning">Reasoning</button>
+                        <button class="category-pill" type="button" data-ai-category="vision">Vision &amp; Multimodal</button>
+                        <button class="category-pill" type="button" data-ai-category="image">Image Generation</button>
+                        <button class="category-pill" type="button" data-ai-category="translation">Translation</button>
+                        <button class="category-pill" type="button" data-ai-category="embeddings">Embeddings</button>
+                        <button class="category-pill" type="button" data-ai-category="specialized">Specialized Models</button>
                     </div>
 
                     <div class="ai-model-hub" aria-label="AI model controls">
@@ -254,7 +294,7 @@
                                 aria-controls="aiModelDropdown"
                             >
                                 <span class="model-trigger-main">
-                                    <span class="model-trigger-label">Model</span>
+                                    <span class="model-trigger-label" id="aiSelectedCategoryLabel">General Chat</span>
                                     <strong id="aiSelectedModelName">Gemini 2.5 Flash</strong>
                                 </span>
                                 <span class="model-badge" id="aiSelectedModelBadge">Free · Default</span>
@@ -267,7 +307,7 @@
                                     <input
                                         type="search"
                                         id="aiModelSearch"
-                                        placeholder="Search free models..."
+                                        placeholder="Search by model name or capability..."
                                         autocomplete="off"
                                     >
                                 </div>
@@ -278,7 +318,7 @@
                                     class="model-listbox"
                                     id="aiModelList"
                                     role="listbox"
-                                    aria-label="Compatible free chat models"
+                                    aria-label="Compatible free AI models"
                                 ></div>
                             </div>
                         </div>
@@ -287,9 +327,18 @@
                             <button
                                 class="secondary-button"
                                 type="button"
+                                id="aiAutoSelectBtn"
+                                data-action="auto-select-model"
+                                title="Automatically choose the recommended compatible model for the selected category"
+                            >
+                                ✦ Auto Select
+                            </button>
+                            <button
+                                class="secondary-button"
+                                type="button"
                                 id="aiRefreshModelsBtn"
                                 data-action="refresh-models"
-                                title="Refresh available free models"
+                                title="Refresh live model catalogue"
                             >
                                 ↻ Refresh
                             </button>
@@ -302,54 +351,134 @@
                         </div>
                     </div>
 
+                    <div class="ai-selected-summary" id="aiSelectedSummary">
+                        <span id="aiSelectedDescription">General-purpose free academic chat model.</span>
+                        <span class="ai-cap-list" id="aiSelectedCapabilities"></span>
+                    </div>
+
                     <div class="ai-fallback-notice" id="aiFallbackNotice" role="status" hidden></div>
-
-                    <div class="helpdesk-presets" aria-label="Suggested academic prompts">
-                        <button class="preset-chip" type="button" data-ai-preset="Explain recursion vs iteration with a simple example and time complexity.">
-                            Explain a concept
-                        </button>
-                        <button class="preset-chip" type="button" data-ai-preset="Help me build a focused 60-minute study session plan based on my current academic workload.">
-                            Plan a study session
-                        </button>
-                        <button class="preset-chip" type="button" data-ai-preset="Summarize these study notes into key bullet points and 3 self-test questions:\n\n[Paste your notes here]">
-                            Summarize my notes
-                        </button>
-                        <button class="preset-chip" type="button" data-ai-preset="How can I use Campus Smart Assistant effectively for attendance, timetable, assignments, and study goals?">
-                            App guide
-                        </button>
-                    </div>
-
-                    <label class="ai-context-toggle" for="aiContextToggle">
-                        <input type="checkbox" id="aiContextToggle">
-                        <span>Share my saved subjects, pending assignments, and study goals with the prompt</span>
-                    </label>
-
-                    <div class="ai-chat-log" id="aiChatMessages" role="log" aria-live="polite" aria-label="AI Help Desk conversation">
-                        <div class="empty-state ai-empty-state">
-                            <div class="empty-icon">✳</div>
-                            <h3>Ask your first academic question</h3>
-                            <p>Ask programming or coursework questions, plan study sessions, or paste notes to summarize.</p>
-                        </div>
-                    </div>
-
                     <p class="dialog-error ai-error-banner" id="aiErrorBanner" hidden></p>
 
-                    <form class="ai-form" id="aiChatForm">
-                        <label class="sr-only" for="aiPromptInput">Ask an academic question</label>
-                        <textarea
-                            id="aiPromptInput"
-                            rows="2"
-                            maxlength="4000"
-                            placeholder="Ask an academic question, paste notes to summarize, or plan a study session..."
-                            required
-                        ></textarea>
-                        <div class="ai-form-footer">
-                            <span class="list-item-meta" id="aiModelMeta">Selected: Gemini 2.5 Flash (gemini-2.5-flash:free)</span>
-                            <button class="primary-button" type="submit" id="aiSendButton">
-                                Send
+                    <div id="aiChatWorkspace">
+                        <div class="helpdesk-presets" aria-label="Suggested academic prompts">
+                            <button class="preset-chip" type="button" data-ai-preset="Explain recursion vs iteration with a simple example and time complexity.">
+                                Explain a concept
+                            </button>
+                            <button class="preset-chip" type="button" data-ai-preset="Help me build a focused 60-minute study session plan based on my current academic workload.">
+                                Plan a study session
+                            </button>
+                            <button class="preset-chip" type="button" data-ai-preset="Summarize these study notes into key bullet points and 3 self-test questions:\n\n[Paste your notes here]">
+                                Summarize my notes
+                            </button>
+                            <button class="preset-chip" type="button" data-ai-preset="How can I use Campus Smart Assistant effectively for attendance, timetable, assignments, and study goals?">
+                                App guide
                             </button>
                         </div>
-                    </form>
+
+                        <div class="ai-chat-options">
+                            <label class="ai-context-toggle" for="aiContextToggle">
+                                <input type="checkbox" id="aiContextToggle">
+                                <span>Share my saved subjects, pending assignments, and study goals with the prompt</span>
+                            </label>
+
+                            <div class="ai-vision-bar" id="aiVisionBar" hidden>
+                                <label class="small-button" for="aiVisionFileInput">+ Attach image (Vision)</label>
+                                <input type="file" id="aiVisionFileInput" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+                                <span class="list-item-meta" id="aiVisionFileLabel">No image attached</span>
+                                <button type="button" class="small-button danger" id="aiVisionClearBtn" hidden>Remove</button>
+                            </div>
+                        </div>
+
+                        <div class="ai-chat-log" id="aiChatMessages" role="log" aria-live="polite" aria-label="AI Help Desk conversation">
+                            <div class="empty-state ai-empty-state">
+                                <div class="empty-icon">✳</div>
+                                <h3>Ask your first academic question</h3>
+                                <p>Ask programming or coursework questions, plan study sessions, or paste notes to summarize.</p>
+                            </div>
+                        </div>
+
+                        <form class="ai-form" id="aiChatForm">
+                            <label class="sr-only" for="aiPromptInput">Ask an academic question</label>
+                            <textarea
+                                id="aiPromptInput"
+                                rows="2"
+                                maxlength="4000"
+                                placeholder="Ask an academic question, paste notes to summarize, or plan a study session..."
+                                required
+                            ></textarea>
+                            <div class="ai-form-footer">
+                                <span class="list-item-meta" id="aiModelMeta">Selected: Gemini 2.5 Flash (gemini-2.5-flash:free)</span>
+                                <button class="primary-button" type="submit" id="aiSendButton">
+                                    Send
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+
+                    <div id="aiImageWorkspace" class="ai-specialized-workspace" hidden>
+                        <div class="ai-mode-note">
+                            <strong>Image Generation Route</strong> — Separated from text chat; routes to <code>POST /images</code>.
+                        </div>
+                        <form class="ai-form" id="aiImageForm">
+                            <label class="sr-only" for="aiImagePromptInput">Describe the image to generate</label>
+                            <textarea
+                                id="aiImagePromptInput"
+                                rows="2"
+                                maxlength="1000"
+                                placeholder="Describe a clean educational diagram, study illustration, or visual concept..."
+                            ></textarea>
+                            <div class="ai-form-footer">
+                                <span class="list-item-meta" id="aiImageStatusMeta">Select an online free Image Generation model to generate images.</span>
+                                <button class="primary-button" type="submit" id="aiImageGenerateBtn">Generate Image</button>
+                            </div>
+                        </form>
+                        <div class="ai-image-results" id="aiImageResults"></div>
+                    </div>
+
+                    <div id="aiEmbeddingsWorkspace" class="ai-specialized-workspace" hidden>
+                        <div class="ai-mode-note">
+                            <strong>Embeddings Route</strong> — Non-chat vector mode; routes to <code>POST /embeddings</code>.
+                        </div>
+                        <form class="ai-form" id="aiEmbeddingsForm">
+                            <label class="sr-only" for="aiEmbeddingsInput">Enter text to generate embeddings</label>
+                            <textarea
+                                id="aiEmbeddingsInput"
+                                rows="2"
+                                maxlength="4000"
+                                placeholder="Enter a sentence, concept, or study note snippet to generate its embedding vector..."
+                            ></textarea>
+                            <div class="ai-form-footer">
+                                <span class="list-item-meta" id="aiEmbeddingsMeta">Uses selected free embedding model (e.g. Voyage).</span>
+                                <button class="primary-button" type="submit" id="aiEmbeddingsBtn">Generate Vector</button>
+                            </div>
+                        </form>
+                        <div class="ai-embeddings-result" id="aiEmbeddingsResult" hidden></div>
+                    </div>
+                </section>
+
+                <section class="panel storage-panel" id="storagePanel" aria-labelledby="storageTitle">
+                    <div class="panel-heading helpdesk-heading">
+                        <div>
+                            <h2 id="storageTitle">Data &amp; Persistent Storage</h2>
+                            <p id="storageSummary">Stored locally in IndexedDB with lightweight preferences.</p>
+                        </div>
+                        <div class="helpdesk-header-actions">
+                            <span class="ai-status-pill connected" id="storageStatusPill">
+                                <span class="ai-status-dot"></span>
+                                <span id="storageStatusText">IndexedDB ready</span>
+                            </span>
+                            <button class="secondary-button" type="button" data-action="export-backup">
+                                Export Backup
+                            </button>
+                            <button class="secondary-button" type="button" data-action="import-backup">
+                                Import Backup
+                            </button>
+                            <input type="file" id="backupFileInput" accept=".json,application/json" hidden>
+                            <button class="small-button danger" type="button" data-action="clear-all-data">
+                                Clear Data
+                            </button>
+                        </div>
+                    </div>
                 </section>
 
                 <section class="quick-actions section-block">
