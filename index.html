@@ -214,12 +214,12 @@
                     <div class="panel-heading helpdesk-heading">
                         <div>
                             <h2 id="helpdeskTitle">AI Help Desk</h2>
-                            <p>Academic assistance via UnoRouter (secure backend proxy required).</p>
+                            <p>Academic Model Hub powered by UnoRouter free chat models.</p>
                         </div>
                         <div class="helpdesk-header-actions">
                             <span class="ai-status-pill" id="aiStatusPill">
                                 <span class="ai-status-dot"></span>
-                                <span id="aiStatusText">Not configured</span>
+                                <span id="aiStatusText">Proxy connected</span>
                             </span>
                             <button class="secondary-button" type="button" data-action="configure-ai">
                                 Configure API
@@ -230,19 +230,79 @@
                         </div>
                     </div>
 
-                    <div class="ai-config-banner" id="aiConfigBanner">
+                    <div class="ai-config-banner" id="aiConfigBanner" hidden>
                         <div>
-                            <strong>Proxy not configured (honest demo state)</strong>
+                            <strong>Proxy disconnected</strong>
                             <p>
-                                Static hosting cannot store API keys safely. Deploy the included
-                                Cloudflare Worker or Vercel proxy with <code>UNOROUTER_API_KEY</code>,
-                                then connect its endpoint URL here.
+                                Reconnect the shared Cloudflare Worker or set a custom UnoRouter
+                                proxy URL to resume AI Help Desk responses.
                             </p>
                         </div>
                         <button class="primary-button" type="button" data-action="configure-ai">
                             Connect Proxy
                         </button>
                     </div>
+
+                    <div class="ai-model-hub" aria-label="AI model controls">
+                        <div class="model-picker" id="aiModelPicker">
+                            <button
+                                type="button"
+                                class="model-picker-trigger"
+                                id="aiModelTrigger"
+                                aria-haspopup="listbox"
+                                aria-expanded="false"
+                                aria-controls="aiModelDropdown"
+                            >
+                                <span class="model-trigger-main">
+                                    <span class="model-trigger-label">Model</span>
+                                    <strong id="aiSelectedModelName">Gemini 2.5 Flash</strong>
+                                </span>
+                                <span class="model-badge" id="aiSelectedModelBadge">Free · Default</span>
+                                <span class="model-chevron" aria-hidden="true">▾</span>
+                            </button>
+
+                            <div class="model-dropdown" id="aiModelDropdown" hidden>
+                                <div class="model-search-row">
+                                    <label class="sr-only" for="aiModelSearch">Search free AI models</label>
+                                    <input
+                                        type="search"
+                                        id="aiModelSearch"
+                                        placeholder="Search free models..."
+                                        autocomplete="off"
+                                    >
+                                </div>
+                                <div class="model-dropdown-meta" id="aiCatalogueStatus">
+                                    Checking available free models...
+                                </div>
+                                <div
+                                    class="model-listbox"
+                                    id="aiModelList"
+                                    role="listbox"
+                                    aria-label="Compatible free chat models"
+                                ></div>
+                            </div>
+                        </div>
+
+                        <div class="ai-hub-right">
+                            <button
+                                class="secondary-button"
+                                type="button"
+                                id="aiRefreshModelsBtn"
+                                data-action="refresh-models"
+                                title="Refresh available free models"
+                            >
+                                ↻ Refresh
+                            </button>
+
+                            <label class="ai-switch" for="aiAutoFallbackToggle" title="Automatically try up to 3 compatible free models if the selected model is busy">
+                                <input type="checkbox" id="aiAutoFallbackToggle" checked>
+                                <span class="ai-switch-track" aria-hidden="true"></span>
+                                <span>Auto Fallback</span>
+                            </label>
+                        </div>
+                    </div>
+
+                    <div class="ai-fallback-notice" id="aiFallbackNotice" role="status" hidden></div>
 
                     <div class="helpdesk-presets" aria-label="Suggested academic prompts">
                         <button class="preset-chip" type="button" data-ai-preset="Explain recursion vs iteration with a simple example and time complexity.">
@@ -267,7 +327,7 @@
                     <div class="ai-chat-log" id="aiChatMessages" role="log" aria-live="polite" aria-label="AI Help Desk conversation">
                         <div class="empty-state ai-empty-state">
                             <div class="empty-icon">✳</div>
-                            <h3>Ready when your UnoRouter proxy is connected</h3>
+                            <h3>Ask your first academic question</h3>
                             <p>Ask programming or coursework questions, plan study sessions, or paste notes to summarize.</p>
                         </div>
                     </div>
@@ -284,7 +344,7 @@
                             required
                         ></textarea>
                         <div class="ai-form-footer">
-                            <span class="list-item-meta" id="aiModelMeta">Model: unorouter/glm-4.5-flash:free</span>
+                            <span class="list-item-meta" id="aiModelMeta">Selected: Gemini 2.5 Flash (gemini-2.5-flash:free)</span>
                             <button class="primary-button" type="submit" id="aiSendButton">
                                 Send
                             </button>

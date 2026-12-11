@@ -7,7 +7,10 @@
 ======================================== */
 
 const STORAGE_KEY = "campusSmartAssistant_v1";
-const DEFAULT_AI_MODEL = "unorouter/glm-4.5-flash:free";
+const MODEL_CACHE_KEY = "campusSmartAssistant_models_v1";
+const DEFAULT_AI_PROXY_URL = "https://campus-assist-unorouter-proxy.vishesh-campus-assistant.workers.dev";
+const DEFAULT_AI_MODEL = "gemini-2.5-flash:free";
+const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
 
 const DEFAULT_DATA = {
     attendanceTarget: 75,
@@ -16,8 +19,10 @@ const DEFAULT_DATA = {
     assignments: [],
     studyGoals: [],
     aiSettings: {
-        proxyUrl: "",
+        proxyUrl: DEFAULT_AI_PROXY_URL,
+        proxyDisabled: false,
         model: DEFAULT_AI_MODEL,
+        autoFallback: true,
         includeAcademicContext: false
     },
     aiChatHistory: [],
@@ -27,6 +32,16 @@ const DEFAULT_DATA = {
 let appData = loadData();
 let toastTimer = null;
 let aiRequestInFlight = false;
+let aiLastUsedModel = "";
+let aiLastFallbackNotice = "";
+let aiCatalogueState = {
+    models: [],
+    loading: false,
+    error: "",
+    stale: false,
+    fetchedAt: 0,
+    proxyUrl: ""
+};
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -112,12 +127,26 @@ function isValidProxyUrl(value) {
 
 function sanitizeAiSettings(raw) {
     const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-    const proxyUrl = String(source.proxyUrl ?? "").trim();
-    const model = String(source.model ?? "").trim();
+    const proxyDisabled = Boolean(source.proxyDisabled);
+    const rawProxyUrl = String(source.proxyUrl ?? "").trim();
+    const resolvedProxyUrl = proxyDisabled
+        ? ""
+        : isValidProxyUrl(rawProxyUrl)
+            ? rawProxyUrl
+            : DEFAULT_AI_PROXY_URL;
+
+    let model = String(source.model ?? "").trim();
+    if (!model || !model.toLowerCase().endsWith(":free")) {
+        model = DEFAULT_AI_MODEL;
+    } else if (resolvedProxyUrl === DEFAULT_AI_PROXY_URL && model === "unorouter/glm-4.5-flash:free") {
+        model = DEFAULT_AI_MODEL;
+    }
 
     return {
-        proxyUrl: isValidProxyUrl(proxyUrl) ? proxyUrl : "",
-        model: model || DEFAULT_AI_MODEL,
+        proxyUrl: resolvedProxyUrl,
+        proxyDisabled,
+        model,
+        autoFallback: source.autoFallback !== false,
         includeAcademicContext: Boolean(source.includeAcademicContext)
     };
 }
@@ -132,6 +161,8 @@ function sanitizeAiChatHistory(items) {
             role: item.role,
             content: String(item.content ?? "").trim(),
             model: typeof item.model === "string" ? item.model : "",
+            modelName: typeof item.modelName === "string" ? item.modelName : "",
+            fallbackUsed: Boolean(item.fallbackUsed),
             timestamp: typeof item.timestamp === "string" ? item.timestamp : ""
         }))
         .filter(item => item.content.length > 0);
@@ -1212,53 +1243,424 @@ function buildAcademicContextSummary() {
     return lines.join("\n\n").slice(0, 1800);
 }
 
-function configureAiHelpDesk() {
-    const modelChoices = [
-        "unorouter/glm-4.5-flash:free",
-        "unorouter/gemma-4-31b-it:free",
-        "unorouter/deepseek-v4-pro",
-        "unorouter/claude-sonnet-5"
-    ];
+function formatAiModelName(modelId) {
+    if (!modelId) return "Gemini 2.5 Flash";
+    const found = aiCatalogueState.models.find(item => item.id === modelId);
+    if (found && found.name) return found.name;
 
+    const withoutProvider = String(modelId).includes("/")
+        ? String(modelId).split("/").slice(1).join("/")
+        : String(modelId);
+    return withoutProvider
+        .replace(/:free$/i, "")
+        .split(/[-_]+/)
+        .filter(Boolean)
+        .map(part => {
+            if (/^\d+(\.\d+)?$/.test(part)) return part;
+            if (/^\d+[bm]$/i.test(part)) return part.toUpperCase();
+            if (/^(it|ai|vl|pro|plus|mini|nano|flash|lite|coder)$/i.test(part)) {
+                return part.length <= 2 ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1).toLowerCase();
+            }
+            if (/^(gpt|glm|llm|qwen|r1|v3|v4)$/i.test(part)) return part.toUpperCase();
+            return part[0].toUpperCase() + part.slice(1);
+        })
+        .join(" ");
+}
+
+function resolveModelsUrl(proxyUrl) {
+    const url = new URL(proxyUrl);
+    if (url.pathname === "/" || url.pathname === "") {
+        url.pathname = "/models";
+    } else if (url.pathname.endsWith("/api/chat")) {
+        url.searchParams.set("route", "models");
+    } else if (url.pathname.endsWith("/chat")) {
+        url.pathname = url.pathname.replace(/\/chat$/, "/models");
+    } else {
+        url.pathname = `${url.pathname.replace(/\/+$/, "")}/models`;
+    }
+    return url.toString();
+}
+
+function readCachedModels(proxyUrl) {
+    try {
+        const raw = sessionStorage.getItem(MODEL_CACHE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || parsed.proxyUrl !== proxyUrl || !Array.isArray(parsed.models)) {
+            return null;
+        }
+        if (Date.now() - Number(parsed.fetchedAt || 0) >= MODEL_CACHE_TTL_MS) {
+            return null;
+        }
+        return parsed;
+    } catch {
+        return null;
+    }
+}
+
+function writeCachedModels(proxyUrl, models, fetchedAt) {
+    try {
+        sessionStorage.setItem(
+            MODEL_CACHE_KEY,
+            JSON.stringify({ proxyUrl, models, fetchedAt })
+        );
+    } catch {
+        // Ignore sessionStorage quota issues; in-memory cache remains active.
+    }
+}
+
+function sanitizeCatalogueModels(rawModels) {
+    if (!Array.isArray(rawModels)) return [];
+    const seen = new Set();
+    const list = [];
+
+    for (const item of rawModels) {
+        if (!item || typeof item !== "object") continue;
+        const id = typeof item.id === "string" ? item.id.trim() : "";
+        if (!id || !id.toLowerCase().endsWith(":free") || item.available === false) continue;
+        if (seen.has(id)) continue;
+        seen.add(id);
+
+        list.push({
+            id,
+            name: typeof item.name === "string" && item.name.trim()
+                ? item.name.trim()
+                : formatAiModelName(id),
+            available: true,
+            status: typeof item.status === "string" && item.status ? item.status : "online",
+            isDefault: id === DEFAULT_AI_MODEL || Boolean(item.isDefault)
+        });
+    }
+
+    return list;
+}
+
+async function fetchAvailableModels({ force = false, quiet = true } = {}) {
+    const settings = appData.aiSettings || DEFAULT_DATA.aiSettings;
+    const proxyUrl = settings.proxyUrl;
+
+    if (settings.proxyDisabled || !isValidProxyUrl(proxyUrl)) {
+        aiCatalogueState = {
+            models: [],
+            loading: false,
+            error: "",
+            stale: false,
+            fetchedAt: 0,
+            proxyUrl: ""
+        };
+        renderModelPicker();
+        return;
+    }
+
+    const now = Date.now();
+    const inMemoryValid =
+        !force &&
+        aiCatalogueState.proxyUrl === proxyUrl &&
+        aiCatalogueState.models.length > 0 &&
+        now - aiCatalogueState.fetchedAt < MODEL_CACHE_TTL_MS;
+
+    if (inMemoryValid) {
+        renderModelPicker();
+        return;
+    }
+
+    if (!force) {
+        const sessionCached = readCachedModels(proxyUrl);
+        if (sessionCached && sessionCached.models.length > 0) {
+            aiCatalogueState = {
+                models: sanitizeCatalogueModels(sessionCached.models),
+                loading: false,
+                error: "",
+                stale: false,
+                fetchedAt: sessionCached.fetchedAt,
+                proxyUrl
+            };
+            renderModelPicker();
+            return;
+        }
+    }
+
+    aiCatalogueState = {
+        ...aiCatalogueState,
+        loading: true,
+        error: "",
+        proxyUrl
+    };
+    renderModelPicker();
+
+    const refreshBtn = $("#aiRefreshModelsBtn");
+    if (refreshBtn) refreshBtn.disabled = true;
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 12000);
+
+    try {
+        let modelsUrl = resolveModelsUrl(proxyUrl);
+        if (force) {
+            const urlObj = new URL(modelsUrl);
+            urlObj.searchParams.set("refresh", "1");
+            modelsUrl = urlObj.toString();
+        }
+
+        const response = await fetch(modelsUrl, {
+            method: "GET",
+            signal: controller.signal
+        });
+
+        let data = null;
+        try {
+            data = await response.json();
+        } catch {
+            data = null;
+        }
+
+        if (!response.ok) {
+            throw new Error(data?.error || `Catalogue returned HTTP ${response.status}.`);
+        }
+
+        const models = sanitizeCatalogueModels(data?.models);
+        if (models.length === 0) {
+            aiCatalogueState = {
+                models: [],
+                loading: false,
+                error: "No compatible free text models were returned. Using default model.",
+                stale: false,
+                fetchedAt: now,
+                proxyUrl
+            };
+        } else {
+            aiCatalogueState = {
+                models,
+                loading: false,
+                error: "",
+                stale: Boolean(data?.stale),
+                fetchedAt: now,
+                proxyUrl
+            };
+            writeCachedModels(proxyUrl, models, now);
+
+            const currentExists = models.some(item => item.id === appData.aiSettings.model);
+            if (!currentExists) {
+                const fallbackDefault = models.find(item => item.id === DEFAULT_AI_MODEL) || models[0];
+                appData.aiSettings.model = fallbackDefault.id;
+                saveData();
+            }
+
+            if (!quiet) {
+                showToast(`Loaded ${models.length} compatible free model(s).`);
+            }
+        }
+    } catch (error) {
+        const message = error?.name === "AbortError"
+            ? "Model catalogue timed out — using default model."
+            : "Catalogue unavailable — using default free model.";
+        aiCatalogueState = {
+            ...aiCatalogueState,
+            loading: false,
+            error: message,
+            proxyUrl
+        };
+        if (!quiet) {
+            showToast(message);
+        }
+    } finally {
+        clearTimeout(timeoutId);
+        if (refreshBtn) refreshBtn.disabled = false;
+        renderAiHelpDesk();
+    }
+}
+
+function getDisplayCatalogueList() {
+    if (aiCatalogueState.models.length > 0) {
+        return aiCatalogueState.models;
+    }
+
+    const currentId = appData.aiSettings?.model || DEFAULT_AI_MODEL;
+    const list = [
+        {
+            id: DEFAULT_AI_MODEL,
+            name: formatAiModelName(DEFAULT_AI_MODEL),
+            available: true,
+            status: "default",
+            isDefault: true
+        }
+    ];
+    if (currentId !== DEFAULT_AI_MODEL && currentId.toLowerCase().endsWith(":free")) {
+        list.push({
+            id: currentId,
+            name: formatAiModelName(currentId),
+            available: true,
+            status: "saved",
+            isDefault: false
+        });
+    }
+    return list;
+}
+
+function closeModelDropdown(restoreFocus = false) {
+    const dropdown = $("#aiModelDropdown");
+    const trigger = $("#aiModelTrigger");
+    if (!dropdown || dropdown.hidden) return;
+    dropdown.hidden = true;
+    if (trigger) {
+        trigger.setAttribute("aria-expanded", "false");
+        if (restoreFocus) trigger.focus();
+    }
+}
+
+function openModelDropdown() {
+    const dropdown = $("#aiModelDropdown");
+    const trigger = $("#aiModelTrigger");
+    const searchInput = $("#aiModelSearch");
+    if (!dropdown || !trigger) return;
+
+    dropdown.hidden = false;
+    trigger.setAttribute("aria-expanded", "true");
+    renderModelPicker();
+
+    if (searchInput) {
+        searchInput.focus();
+    }
+}
+
+function selectAiModel(modelId) {
+    if (!modelId || !modelId.toLowerCase().endsWith(":free")) return;
+    appData.aiSettings.model = modelId;
+    aiLastFallbackNotice = "";
+    aiLastUsedModel = "";
+    saveData();
+    closeModelDropdown(true);
+    renderAiHelpDesk();
+    showToast(`Model selected: ${formatAiModelName(modelId)}`);
+}
+
+function renderModelPicker() {
+    const settings = appData.aiSettings || DEFAULT_DATA.aiSettings;
+    const isConnected = !settings.proxyDisabled && isValidProxyUrl(settings.proxyUrl);
+    const selectedId = settings.model || DEFAULT_AI_MODEL;
+    const selectedName = formatAiModelName(selectedId);
+
+    const nameEl = $("#aiSelectedModelName");
+    if (nameEl) nameEl.textContent = selectedName;
+
+    const badgeEl = $("#aiSelectedModelBadge");
+    if (badgeEl) {
+        if (!isConnected) {
+            badgeEl.textContent = "Offline";
+            badgeEl.classList.add("muted");
+        } else if (aiCatalogueState.loading) {
+            badgeEl.textContent = "Checking...";
+            badgeEl.classList.remove("muted");
+        } else if (aiCatalogueState.error) {
+            badgeEl.textContent = "Default · Free";
+            badgeEl.classList.remove("muted");
+        } else {
+            badgeEl.textContent = selectedId === DEFAULT_AI_MODEL ? "Online · Default" : "Online · Free";
+            badgeEl.classList.remove("muted");
+        }
+    }
+
+    const statusEl = $("#aiCatalogueStatus");
+    const catalogueList = getDisplayCatalogueList();
+    if (statusEl) {
+        if (!isConnected) {
+            statusEl.textContent = "Connect a proxy to fetch live free models.";
+        } else if (aiCatalogueState.loading) {
+            statusEl.textContent = "Loading compatible free text models...";
+        } else if (aiCatalogueState.error) {
+            statusEl.textContent = aiCatalogueState.error;
+        } else {
+            const staleNote = aiCatalogueState.stale ? " (cached)" : "";
+            statusEl.textContent = `${catalogueList.length} compatible free model(s) online${staleNote}`;
+        }
+    }
+
+    const listEl = $("#aiModelList");
+    if (!listEl) return;
+
+    const searchEl = $("#aiModelSearch");
+    const query = (searchEl?.value || "").trim().toLowerCase();
+    const filtered = catalogueList.filter(item =>
+        !query ||
+        item.name.toLowerCase().includes(query) ||
+        item.id.toLowerCase().includes(query)
+    );
+
+    if (filtered.length === 0) {
+        listEl.innerHTML = `<div class="model-empty">No free chat models match "${escapeHTML(query)}".</div>`;
+        return;
+    }
+
+    listEl.innerHTML = filtered.map(item => {
+        const isSelected = item.id === selectedId;
+        const statusLabel = item.id === DEFAULT_AI_MODEL ? "Online · Default" : "Online · Free";
+        return `
+            <button
+                type="button"
+                class="model-option${isSelected ? " selected" : ""}"
+                role="option"
+                aria-selected="${isSelected ? "true" : "false"}"
+                data-select-model="${escapeHTML(item.id)}"
+            >
+                <span class="model-option-info">
+                    <span class="model-option-name">${isSelected ? "✓ " : ""}${escapeHTML(item.name)}</span>
+                    <span class="model-option-id">${escapeHTML(item.id)}</span>
+                </span>
+                <span class="model-option-status">${escapeHTML(statusLabel)}</span>
+            </button>
+        `;
+    }).join("");
+}
+
+function configureAiHelpDesk() {
     openDialog(
-        "Configure AI Help Desk",
-        "Connect your deployed UnoRouter backend proxy (Cloudflare Worker or Vercel). Keep UNOROUTER_API_KEY on the server, never in browser code.",
+        "Configure AI Proxy",
+        "All visitors use the shared Cloudflare Worker by default. You can override it with your own Worker URL or leave it blank to disconnect. UNOROUTER_API_KEY stays strictly on the server.",
         `
-            ${field("proxyUrl", "Backend Proxy Endpoint URL (optional)", "url", {
+            ${field("proxyUrl", "Backend Proxy Endpoint URL", "url", {
                 required: false,
-                placeholder: "https://your-worker.workers.dev"
+                placeholder: DEFAULT_AI_PROXY_URL
             })}
-            ${field("aiModel", "UnoRouter Model ID", "text", {
-                list: "unorouterModelSuggestions",
-                placeholder: DEFAULT_AI_MODEL
-            })}
-            <datalist id="unorouterModelSuggestions">
-                ${modelChoices.map(model => `<option value="${escapeHTML(model)}"></option>`).join("")}
-            </datalist>
+            <div class="subject-actions">
+                <button type="button" class="small-button" id="resetProxyDefaultBtn">
+                    Use Default Cloudflare Worker
+                </button>
+            </div>
         `,
-        "Save Settings",
+        "Save Proxy Settings",
         values => {
             const proxyUrl = (values.proxyUrl ?? "").trim();
-            const model = (values.aiModel ?? "").trim() || DEFAULT_AI_MODEL;
 
             if (proxyUrl && !isValidProxyUrl(proxyUrl)) {
                 return "Enter a valid https:// proxy URL (or http://localhost for local testing).";
             }
 
-            if (!/^[a-zA-Z0-9._:/-]{3,100}$/.test(model)) {
-                return "Enter a valid UnoRouter model ID (e.g. unorouter/glm-4.5-flash:free).";
-            }
-
+            const prevUrl = appData.aiSettings.proxyUrl;
             appData.aiSettings.proxyUrl = proxyUrl;
-            appData.aiSettings.model = model;
+            appData.aiSettings.proxyDisabled = !proxyUrl;
             saveData();
             setAiError("");
+            aiLastFallbackNotice = "";
             renderAiHelpDesk();
+
+            if (proxyUrl && proxyUrl !== prevUrl) {
+                fetchAvailableModels({ force: true, quiet: true });
+            } else if (!proxyUrl) {
+                aiCatalogueState = {
+                    models: [],
+                    loading: false,
+                    error: "",
+                    stale: false,
+                    fetchedAt: 0,
+                    proxyUrl: ""
+                };
+                renderAiHelpDesk();
+            }
 
             showToast(
                 proxyUrl
                     ? "UnoRouter proxy endpoint saved."
-                    : "Proxy disconnected. AI Help Desk is in unconfigured mode."
+                    : "Proxy disconnected."
             );
         }
     );
@@ -1268,9 +1670,12 @@ function configureAiHelpDesk() {
         urlInput.value = appData.aiSettings.proxyUrl || "";
     }
 
-    const modelInput = $("#aiModel");
-    if (modelInput) {
-        modelInput.value = appData.aiSettings.model || DEFAULT_AI_MODEL;
+    const resetBtn = $("#resetProxyDefaultBtn");
+    if (resetBtn && urlInput) {
+        resetBtn.addEventListener("click", () => {
+            urlInput.value = DEFAULT_AI_PROXY_URL;
+            urlInput.focus();
+        });
     }
 }
 
@@ -1281,6 +1686,8 @@ function clearAiChat() {
     }
 
     appData.aiChatHistory = [];
+    aiLastUsedModel = "";
+    aiLastFallbackNotice = "";
     saveData();
     setAiError("");
     renderAiHelpDesk();
@@ -1289,13 +1696,15 @@ function clearAiChat() {
 
 function renderAiHelpDesk() {
     const settings = appData.aiSettings || DEFAULT_DATA.aiSettings;
-    const isConnected = isValidProxyUrl(settings.proxyUrl);
+    const isConnected = !settings.proxyDisabled && isValidProxyUrl(settings.proxyUrl);
+    const selectedId = settings.model || DEFAULT_AI_MODEL;
+    const selectedName = formatAiModelName(selectedId);
 
     const statusPill = $("#aiStatusPill");
     const statusText = $("#aiStatusText");
     if (statusPill && statusText) {
         statusPill.classList.toggle("connected", isConnected);
-        statusText.textContent = isConnected ? "Proxy connected" : "Not configured";
+        statusText.textContent = isConnected ? "Proxy connected" : "Disconnected";
     }
 
     const banner = $("#aiConfigBanner");
@@ -1303,9 +1712,23 @@ function renderAiHelpDesk() {
         banner.hidden = isConnected;
     }
 
+    const fallbackToggle = $("#aiAutoFallbackToggle");
+    if (fallbackToggle) {
+        fallbackToggle.checked = settings.autoFallback !== false;
+    }
+
+    const fallbackNoticeEl = $("#aiFallbackNotice");
+    if (fallbackNoticeEl) {
+        fallbackNoticeEl.textContent = aiLastFallbackNotice;
+        fallbackNoticeEl.hidden = !aiLastFallbackNotice;
+    }
+
     const modelMeta = $("#aiModelMeta");
     if (modelMeta) {
-        modelMeta.textContent = `Model: ${settings.model || DEFAULT_AI_MODEL}`;
+        const lastUsedNote = aiLastUsedModel && aiLastUsedModel !== selectedId
+            ? ` · Last used: ${formatAiModelName(aiLastUsedModel)}`
+            : "";
+        modelMeta.textContent = `Selected: ${selectedName} (${selectedId})${lastUsedNote}`;
     }
 
     const contextToggle = $("#aiContextToggle");
@@ -1318,6 +1741,8 @@ function renderAiHelpDesk() {
         clearButton.disabled = appData.aiChatHistory.length === 0;
     }
 
+    renderModelPicker();
+
     const container = $("#aiChatMessages");
     if (!container) return;
 
@@ -1325,11 +1750,11 @@ function renderAiHelpDesk() {
         container.innerHTML = `
             <div class="empty-state ai-empty-state">
                 <div class="empty-icon">✳</div>
-                <h3>${isConnected ? "Ask your first academic question" : "Ready when your UnoRouter proxy is connected"}</h3>
+                <h3>${isConnected ? "Ask your first academic question" : "AI Help Desk is disconnected"}</h3>
                 <p>
                     ${isConnected
-                        ? "Ask programming or coursework questions, plan study sessions, or paste notes to summarize."
-                        : "Connect a Cloudflare Worker or Vercel proxy endpoint above to enable live UnoRouter responses."}
+                        ? "Choose any compatible free model above, ask coursework questions, plan study sessions, or paste notes to summarize."
+                        : "Click Connect Proxy above to reconnect the shared Cloudflare Worker or your custom endpoint."}
                 </p>
             </div>
         `;
@@ -1338,7 +1763,9 @@ function renderAiHelpDesk() {
 
     container.innerHTML = appData.aiChatHistory.map(message => {
         const isUser = message.role === "user";
-        const label = isUser ? "You" : `AI Help Desk${message.model ? ` · ${message.model}` : ""}`;
+        const modelDisplay = message.modelName || (message.model ? formatAiModelName(message.model) : "");
+        const fallbackBadge = !isUser && message.fallbackUsed ? " (fallback)" : "";
+        const label = isUser ? "You" : `AI Help Desk${modelDisplay ? ` · ${modelDisplay}${fallbackBadge}` : ""}`;
         const timeText = message.timestamp
             ? new Date(message.timestamp).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })
             : "";
@@ -1371,13 +1798,20 @@ async function sendAiPrompt(rawPrompt) {
     }
 
     const settings = appData.aiSettings || DEFAULT_DATA.aiSettings;
-    if (!isValidProxyUrl(settings.proxyUrl)) {
-        setAiError("No UnoRouter proxy URL is configured. Click \"Connect Proxy\" to set your backend endpoint.");
-        showToast("Configure a UnoRouter proxy endpoint first.");
+    if (settings.proxyDisabled || !isValidProxyUrl(settings.proxyUrl)) {
+        setAiError("No UnoRouter proxy URL is active. Click \"Connect Proxy\" to enable the AI Help Desk.");
+        showToast("Connect the AI proxy first.");
+        return;
+    }
+
+    const selectedModel = settings.model || DEFAULT_AI_MODEL;
+    if (!selectedModel.toLowerCase().endsWith(":free")) {
+        setAiError("Only free-tier models are allowed in this Model Hub.");
         return;
     }
 
     setAiError("");
+    aiLastFallbackNotice = "";
     aiRequestInFlight = true;
 
     const sendButton = $("#aiSendButton");
@@ -1392,6 +1826,8 @@ async function sendAiPrompt(rawPrompt) {
         role: "user",
         content: prompt,
         model: "",
+        modelName: "",
+        fallbackUsed: false,
         timestamp: new Date().toISOString()
     };
 
@@ -1402,7 +1838,7 @@ async function sendAiPrompt(rawPrompt) {
     if (input) input.value = "";
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 30000);
+    const timeoutId = setTimeout(() => controller.abort(), 55000);
 
     try {
         const requestMessages = appData.aiChatHistory
@@ -1410,7 +1846,8 @@ async function sendAiPrompt(rawPrompt) {
             .map(item => ({ role: item.role, content: item.content }));
 
         const payload = {
-            model: settings.model || DEFAULT_AI_MODEL,
+            model: selectedModel,
+            autoFallback: settings.autoFallback !== false,
             messages: requestMessages,
             systemContext: settings.includeAcademicContext ? buildAcademicContextSummary() : ""
         };
@@ -1438,13 +1875,30 @@ async function sendAiPrompt(rawPrompt) {
             throw new Error("Proxy returned an empty AI response.");
         }
 
+        const usedModel = typeof data?.model === "string" && data.model.trim()
+            ? data.model.trim()
+            : selectedModel;
+        const usedModelName = typeof data?.modelName === "string" && data.modelName.trim()
+            ? data.modelName.trim()
+            : formatAiModelName(usedModel);
+        const fallbackUsed = Boolean(data?.fallbackUsed) || usedModel !== selectedModel;
+
+        aiLastUsedModel = usedModel;
+        aiLastFallbackNotice = fallbackUsed
+            ? (typeof data?.notice === "string" && data.notice.trim()
+                ? data.notice.trim()
+                : `${formatAiModelName(selectedModel)} was busy — answered using backup model ${usedModelName}.`)
+            : "";
+
         appData.aiChatHistory = [
             ...appData.aiChatHistory,
             {
                 id: generateId(),
                 role: "assistant",
                 content: reply,
-                model: typeof data?.model === "string" ? data.model : settings.model,
+                model: usedModel,
+                modelName: usedModelName,
+                fallbackUsed,
                 timestamp: new Date().toISOString()
             }
         ].slice(-30);
@@ -1453,14 +1907,15 @@ async function sendAiPrompt(rawPrompt) {
         renderAiHelpDesk();
     } catch (error) {
         appData.aiChatHistory = previousHistory;
+        aiLastFallbackNotice = "";
         saveData();
         renderAiHelpDesk();
         if (input) input.value = prompt;
 
         const message = error?.name === "AbortError"
-            ? "Request timed out after 30 seconds. Check your proxy or try a shorter prompt."
+            ? "Request timed out while waiting for the AI service. Please try again."
             : error?.message === "Failed to fetch"
-                ? "Could not reach the proxy URL. Verify the endpoint is deployed and allows this origin via CORS."
+                ? "AI service is currently unreachable. Check your internet connection or proxy settings."
                 : error?.message || "Could not complete the AI request.";
 
         setAiError(message);
@@ -1478,6 +1933,11 @@ function setupAiHelpDesk() {
     const form = $("#aiChatForm");
     const input = $("#aiPromptInput");
     const contextToggle = $("#aiContextToggle");
+    const fallbackToggle = $("#aiAutoFallbackToggle");
+    const modelTrigger = $("#aiModelTrigger");
+    const modelSearch = $("#aiModelSearch");
+    const modelList = $("#aiModelList");
+    const modelPicker = $("#aiModelPicker");
 
     if (form && input) {
         form.addEventListener("submit", event => {
@@ -1508,6 +1968,57 @@ function setupAiHelpDesk() {
             saveData();
         });
     }
+
+    if (fallbackToggle) {
+        fallbackToggle.addEventListener("change", () => {
+            appData.aiSettings.autoFallback = fallbackToggle.checked;
+            saveData();
+            showToast(
+                fallbackToggle.checked
+                    ? "Automatic model fallback enabled."
+                    : "Automatic model fallback disabled."
+            );
+        });
+    }
+
+    if (modelTrigger) {
+        modelTrigger.addEventListener("click", () => {
+            const dropdown = $("#aiModelDropdown");
+            if (dropdown && dropdown.hidden) {
+                openModelDropdown();
+                fetchAvailableModels({ force: false, quiet: true });
+            } else {
+                closeModelDropdown(false);
+            }
+        });
+    }
+
+    if (modelSearch) {
+        modelSearch.addEventListener("input", () => {
+            renderModelPicker();
+        });
+    }
+
+    if (modelList) {
+        modelList.addEventListener("click", event => {
+            const option = event.target.closest("[data-select-model]");
+            if (!option) return;
+            selectAiModel(option.dataset.selectModel);
+        });
+    }
+
+    document.addEventListener("click", event => {
+        if (modelPicker && !modelPicker.contains(event.target)) {
+            closeModelDropdown(false);
+        }
+    });
+
+    document.addEventListener("keydown", event => {
+        const dropdown = $("#aiModelDropdown");
+        if (event.key === "Escape" && dropdown && !dropdown.hidden) {
+            closeModelDropdown(true);
+        }
+    });
 }
 
 /* ========================================
@@ -1686,6 +2197,10 @@ function setupActions() {
                 configureAiHelpDesk();
                 break;
 
+            case "refresh-models":
+                fetchAvailableModels({ force: true, quiet: false });
+                break;
+
             case "clear-ai-chat":
                 clearAiChat();
                 break;
@@ -1726,6 +2241,7 @@ function initializeApp() {
     setupActions();
     setupAiHelpDesk();
     renderDashboard();
+    fetchAvailableModels({ force: false, quiet: true });
 
     console.info("Campus Smart Assistant initialized.");
 }

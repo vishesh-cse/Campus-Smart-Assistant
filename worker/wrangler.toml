@@ -5,6 +5,17 @@ compatibility_date = "2026-01-01"
 [vars]
 ALLOWED_ORIGINS = "https://vishesh-cse.github.io,http://127.0.0.1:8765,http://localhost:8765"
 UNOROUTER_DEFAULT_MODEL = "gemini-2.5-flash:free"
+RATE_LIMIT_MAX_REQUESTS = "15"
+RATE_LIMIT_MODELS_MAX = "30"
+RATE_LIMIT_WINDOW_SEC = "60"
+
+[[ratelimits]]
+name = "AI_RATE_LIMITER"
+namespace_id = "1001"
+
+[ratelimits.simple]
+limit = 15
+period = 60
 
 # Set your secret securely with:
 #   npx wrangler secret put UNOROUTER_API_KEY
